@@ -126,7 +126,8 @@ class P40ApiClient:
         """
         self._host = host
         self._session = session
-        # False: the certificate is self-signed, so only the fingerprint can check it
+        # False: the certificate is self-signed, so only the fingerprint can check it. No
+        # request follows a redirect: it could lead to plain HTTP, where nothing is checked.
         self._ssl: aiohttp.Fingerprint | bool = (
             aiohttp.Fingerprint(bytes.fromhex(fingerprint)) if fingerprint else False
         )
@@ -155,7 +156,7 @@ class P40ApiClient:
         ):
             try:
                 async with asyncio.timeout(API_TIMEOUT):
-                    async with session.get(f"{self._base_url}{path}", ssl=self._ssl) as response:
+                    async with session.get(f"{self._base_url}{path}", ssl=self._ssl, allow_redirects=False) as response:
                         if response.status == 200 and re.fullmatch(
                             answer, (await response.text()).strip()
                         ):
@@ -183,7 +184,7 @@ class P40ApiClient:
                 async with session.post(
                     url,
                     json={"username": username, "password": password},
-                    ssl=self._ssl,
+                    ssl=self._ssl, allow_redirects=False,
                 ) as response:
                     status = response.status
                     if status == 200:
@@ -241,7 +242,7 @@ class P40ApiClient:
                     async with session.post(
                         f"{self._base_url}/v2/jwt/refresh",
                         headers={"Authorization": f"Bearer {self._refresh_token}"},
-                        ssl=self._ssl,
+                        ssl=self._ssl, allow_redirects=False,
                     ) as response:
                         status = response.status
                         if status == 200:
@@ -290,7 +291,7 @@ class P40ApiClient:
                 # No query values here: start-charging carries the RFID token in one
                 _LOGGER.debug("Sending %s request to %s", method, url)
                 async with session.request(
-                    method, url, json=json_data, headers=headers, ssl=self._ssl, params=params
+                    method, url, json=json_data, headers=headers, ssl=self._ssl, allow_redirects=False, params=params
                 ) as response:
                     _LOGGER.debug("Response from %s: status=%s", path, response.status)
                     # 202: the vendor's API description lists it next to 200 for a wallbox read
@@ -323,39 +324,35 @@ class P40ApiClient:
                          path, "details withheld" if params else err, type(err).__name__)
             return None
 
-    async def get_device_info(self) -> P40DeviceInfo | None:
-        """Get device information."""
-        # Get serial number - Note: /serialnumber returns plain text, not JSON
-        # In firmware 2.4.0 (PKG-1.4.0) this endpoint may return HTTP 500;
-        # in that case we fall back to the wallbox serial number from /v2/wallboxes.
-        session = self._session
-        url = f"{self._base_url}/serialnumber"
+    async def reported_serial(self) -> str | None:
+        """The serial number the host reports without a login.
 
-        serial_number: str | None = None
+        None when it reports none: firmware 2.4.0 (PKG-1.4.0) can answer with HTTP 500. The
+        wallbox list, which needs the login, names it then.
+        """
         try:
             async with asyncio.timeout(API_TIMEOUT):
-                async with session.get(url, ssl=self._ssl) as response:
+                async with self._session.get(
+                    f"{self._base_url}/serialnumber", ssl=self._ssl, allow_redirects=False
+                ) as response:
                     if response.status == 200:
                         # Plain digits, or the same as a JSON string: one form for both
-                        serial_number = (await response.text()).strip().strip('"') or None
-                    else:
-                        _LOGGER.debug(
-                            "Request to /serialnumber failed with status %s, "
-                            "falling back to wallbox serial number",
-                            response.status,
-                        )
+                        return (await response.text()).strip().strip('"') or None
+                    _LOGGER.debug("Request to /serialnumber failed with status %s", response.status)
         except (asyncio.TimeoutError, aiohttp.ClientError) as err:
-            _LOGGER.warning(
-                "Error during request to /serialnumber: %s, "
-                "falling back to wallbox serial number",
-                err,
-            )
+            _LOGGER.warning("Error during request to /serialnumber: %s", err)
+        return None
+
+    async def get_device_info(self) -> P40DeviceInfo | None:
+        """Get device information."""
+        serial_number = await self.reported_serial()
+        session = self._session
 
         # Get version info - Note: /version returns a JSON string (e.g., "2.3.0-SNAPSHOT")
         version = ""
         try:
             async with asyncio.timeout(API_TIMEOUT):
-                async with session.get(f"{self._base_url}/version", ssl=self._ssl) as response:
+                async with session.get(f"{self._base_url}/version", ssl=self._ssl, allow_redirects=False) as response:
                     if response.status == 200:
                         version = await response.json()  # Returns a JSON string
                     else:

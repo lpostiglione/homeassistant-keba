@@ -10,6 +10,7 @@ import voluptuous as vol
 
 from homeassistant.config_entries import (
     SOURCE_REAUTH,
+    SOURCE_ZEROCONF,
     ConfigEntry,
     ConfigFlow,
     ConfigFlowResult,
@@ -36,7 +37,12 @@ from .const import (
     REMOVED_ENTITIES,
     bare,
 )
-from .p40_api import P40ApiClient, P40AuthError, certificate_fingerprint
+from .p40_api import (
+    P40ApiClient,
+    P40AuthError,
+    P40CertificateError,
+    certificate_fingerprint,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -51,38 +57,63 @@ STEP_USER_SCHEMA = vol.Schema(
 )
 
 
-async def validate_input(hass: HomeAssistant, data: Mapping[str, Any]) -> dict[str, str]:
+class CertificateChanged(HomeAssistantError):
+    """A wallbox that is set up shows another certificate than the one stored for it."""
+
+    def __init__(self, entry: ConfigEntry, host: str, shown: str) -> None:
+        """Keep the entry, the address that was asked and the fingerprint it showed."""
+        super().__init__(f"{host} shows another certificate than the one stored")
+        self.entry, self.host, self.shown = entry, host, shown
+
+
+async def validate_input(
+    hass: HomeAssistant,
+    data: Mapping[str, Any],
+    entries: list[ConfigEntry],
+    accepted: str | None = None,
+) -> dict[str, str]:
     """Log in to the wallbox and return its title, serial number and certificate fingerprint.
 
-    The password only goes over a connection that shows the fingerprint in `data`, or, for
-    a wallbox that has none stored yet, the one read here and returned.
+    The password only goes over a connection that shows the fingerprint returned here. If
+    one of `entries` is set up at this address or for this wallbox with another fingerprint,
+    and the user has not `accepted` the one shown, CertificateChanged is raised: before the
+    password is sent, unless the host names its wallbox only after the login.
 
     Raises P40AuthError when the wallbox rejects the password, CannotConnect otherwise.
     """
+    host = data[CONF_HOST]
     api_client = None
+
+    def check_pin(serial: str | None) -> None:
+        for entry in entries:
+            pin = entry.data.get(CONF_FINGERPRINT)
+            same = entry.data[CONF_HOST] == host or (serial and bare(entry.unique_id) == serial)
+            if same and pin and pin != shown and shown != accepted:
+                raise CertificateChanged(entry, host, shown)
+
     try:
-        fingerprint = data.get(CONF_FINGERPRINT) or await certificate_fingerprint(data[CONF_HOST])
-        api_client = P40ApiClient(
-            data[CONF_HOST], async_get_clientsession(hass, verify_ssl=False), fingerprint
-        )
-        logged_in = await api_client.is_p40() and await api_client.login(
-            password=data.get(CONF_PASSWORD, "")
-        )
+        shown = await certificate_fingerprint(host)
+        api_client = P40ApiClient(host, async_get_clientsession(hass, verify_ssl=False), shown)
+        logged_in = await api_client.is_p40()
+        if logged_in:
+            check_pin(await api_client.reported_serial())
+            logged_in = await api_client.login(password=data.get(CONF_PASSWORD, ""))
         device_info = await api_client.get_device_info() if logged_in else None
-    except P40AuthError:
+    except (P40AuthError, CertificateChanged):
         raise
     except Exception as exc:
-        _LOGGER.warning("Could not reach a P40 at %s: %r", data[CONF_HOST], exc)
+        _LOGGER.warning("Could not reach a P40 at %s: %r", host, exc)
         raise CannotConnect from exc
     finally:
         if api_client:
             await api_client.close()
     if not device_info:
         raise CannotConnect
+    check_pin(device_info.device_id)  # for a host that names its wallbox only after the login
     return {
         "title": device_info.model,
         "unique_id": device_info.device_id,
-        CONF_FINGERPRINT: fingerprint,
+        CONF_FINGERPRINT: shown,
     }
 
 
@@ -95,14 +126,21 @@ class KebaP40ConfigFlow(ConfigFlow, domain=DOMAIN):
     _title = ""
     _old_entry_id = ""  # the old entry the migrate form named
     _host: str | None = None  # the address a wallbox announced itself at
-    _fingerprint = ""  # the certificate the certificate form asks about
+    _changed: CertificateChanged | None = None  # what the certificate form asks about
+    _accepted: str | None = None  # the fingerprint the user accepted there
+    _resume: tuple | None = None  # the step to go on with after it, and its input
 
     async def _validate(
-        self, data: Mapping[str, Any], errors: dict[str, str]
+        self, data: Mapping[str, Any], errors: dict[str, str], entries: list[ConfigEntry]
     ) -> dict[str, str] | None:
-        """Check host and password. None when they fail, with the reason in `errors`."""
+        """Check host and password. None when they fail, with the reason in `errors`.
+
+        Raises CertificateChanged, which `_ask` turns into the certificate form.
+        """
         try:
-            return await validate_input(self.hass, data)
+            return await validate_input(self.hass, data, entries, self._accepted)
+        except P40CertificateError:  # another one than a moment ago, when it was read
+            errors["base"] = "cannot_connect"
         except P40AuthError:
             errors["base"] = "invalid_auth"
         except CannotConnect:
@@ -133,8 +171,16 @@ class KebaP40ConfigFlow(ConfigFlow, domain=DOMAIN):
     ) -> ConfigFlowResult:
         """Handle the initial step."""
         errors: dict[str, str] = {}
-        if user_input is not None and (info := await self._validate(user_input, errors)):
-            # Typed in by the user: the certificate this address shows now is the one to expect
+        info = None
+        if user_input is not None:
+            try:
+                info = await self._validate(user_input, errors, self._async_current_entries())
+            except CertificateChanged as changed:
+                return await self._ask(changed, self.async_step_user, user_input)
+        if info:
+            if self.source == SOURCE_ZEROCONF and info["unique_id"] != self.unique_id:
+                # Not the wallbox that was offered: nothing is set up or changed in its name
+                return self.async_abort(reason="unique_id_mismatch")
             user_input = {**user_input, CONF_FINGERPRINT: info[CONF_FINGERPRINT]}
             if existing := self._entry_of(info["unique_id"]):
                 # Adding a wallbox again is how it gets a new address. It is set up again
@@ -144,7 +190,8 @@ class KebaP40ConfigFlow(ConfigFlow, domain=DOMAIN):
                 return self.async_update_reload_and_abort(
                     existing, data_updates=user_input, reason="already_configured"
                 )
-            await self.async_set_unique_id(info["unique_id"])
+            # Not stopped by an offer for the same wallbox that waits: this entry ends it
+            await self.async_set_unique_id(info["unique_id"], raise_on_progress=False)
             self._data, self._title = user_input, info["title"]
             return await self.async_step_migrate()
 
@@ -165,7 +212,9 @@ class KebaP40ConfigFlow(ConfigFlow, domain=DOMAIN):
         the user still enters the password, and an entry that exists is left as it is.
         """
         serial = bare(str(discovery_info.properties.get("serialnumber", "")))
-        if not serial.isdigit():
+        # shortcut: IPv4 only, the API was never tried over IPv6; upgrade when a wallbox
+        # announces nothing else
+        if not serial.isdigit() or discovery_info.ip_address.version != 4:
             return self.async_abort(reason="invalid_discovery")
         if self._entry_of(serial):
             return self.async_abort(reason="already_configured")
@@ -214,36 +263,47 @@ class KebaP40ConfigFlow(ConfigFlow, domain=DOMAIN):
     ) -> ConfigFlowResult:
         """Handle a password the wallbox rejected, or a certificate that is not the stored one."""
         entry = self._get_reauth_entry()
+        host = entry.data[CONF_HOST]
         try:
-            self._fingerprint = await certificate_fingerprint(entry.data[CONF_HOST])
+            shown = await certificate_fingerprint(host)
         except (OSError, TimeoutError):
             return await self.async_step_reauth_confirm()  # which checks it when it connects
-        if entry.data.get(CONF_FINGERPRINT) not in (None, self._fingerprint):
-            return await self.async_step_certificate()
+        if entry.data.get(CONF_FINGERPRINT) not in (None, shown):
+            return await self._ask(CertificateChanged(entry, host, shown))
         return await self.async_step_reauth_confirm()
+
+    async def _ask(
+        self, changed: CertificateChanged, step=None, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Show the certificate form, and go on with `step` once the user accepts."""
+        self._changed, self._resume = changed, step and (step, user_input)
+        return await self.async_step_certificate()
 
     async def async_step_certificate(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
         """Ask before another certificate than the stored one is trusted.
 
-        Nothing was sent over the connection that showed it. Submitting stores the one this
-        form names, so a third one would be asked about again.
+        Submitting accepts the one this form names, so a third one would be asked about again.
         """
-        entry = self._get_reauth_entry()
+        changed = self._changed
         if user_input is not None:
+            self._accepted = changed.shown
+            if self._resume:  # the form the user had filled in: check it again, and store
+                step, pending = self._resume
+                return await step(pending)
             return self.async_update_reload_and_abort(
-                entry,
-                data_updates={CONF_FINGERPRINT: self._fingerprint},
+                changed.entry,
+                data_updates={CONF_FINGERPRINT: changed.shown},
                 reason="certificate_accepted",
             )
         return self.async_show_form(
             step_id="certificate",
             description_placeholders={
-                "name": entry.title,
-                "host": entry.data[CONF_HOST],
-                "old": entry.data[CONF_FINGERPRINT],
-                "new": self._fingerprint,
+                "name": changed.entry.title,
+                "host": changed.host,
+                "old": changed.entry.data[CONF_FINGERPRINT],
+                "new": changed.shown,
             },
         )
 
@@ -253,12 +313,18 @@ class KebaP40ConfigFlow(ConfigFlow, domain=DOMAIN):
         """Ask for the wallbox's current password."""
         entry = self._get_reauth_entry()
         errors: dict[str, str] = {}
-        if user_input is not None and (
-            info := await self._validate({**entry.data, **user_input}, errors)
-        ):
+        info = None
+        if user_input is not None:
+            try:
+                info = await self._validate({**entry.data, **user_input}, errors, [entry])
+            except CertificateChanged as changed:
+                return await self._ask(changed, self.async_step_reauth_confirm, user_input)
+        if info:
             if info["unique_id"] != bare(entry.unique_id):
                 return self.async_abort(reason="unique_id_mismatch")
-            return self.async_update_reload_and_abort(entry, data_updates=user_input)
+            return self.async_update_reload_and_abort(
+                entry, data_updates={**user_input, CONF_FINGERPRINT: info[CONF_FINGERPRINT]}
+            )
 
         return self.async_show_form(
             step_id="reauth_confirm",

@@ -15,7 +15,7 @@
     "flow_title": "{name}",
     "step": {
       "certificate": {
-        "description": "Die Wallbox unter {host} zeigt ein anderes Zertifikat als bei der Einrichtung. Es wurde nichts an sie gesendet.\n\nEine Wallbox erzeugt nach dem Zurücksetzen auf Werkseinstellungen ein neues Zertifikat, möglicherweise auch nach einem Firmware-Update. Wenn beides nicht zutrifft, antwortet vielleicht ein anderes Gerät unter dieser Adresse: Schließe diesen Dialog und prüfe zuerst die Adresse.\n\nGespeichert: `{old}`\nJetzt gezeigt: `{new}`\n\nMit Absenden wird dem jetzt gezeigten Zertifikat vertraut.",
+        "description": "Die Wallbox unter {host} zeigt ein anderes Zertifikat als das für {name} gespeicherte. Bis zum Absenden wird nichts gespeichert und das gespeicherte Passwort nicht dorthin gesendet.\n\nEine Wallbox erzeugt nach dem Zurücksetzen auf Werkseinstellungen ein neues Zertifikat, möglicherweise auch nach einem Firmware-Update. Wenn beides nicht zutrifft, antwortet vielleicht ein anderes Gerät unter dieser Adresse: Schließe diesen Dialog und prüfe zuerst die Adresse.\n\nGespeichert: `{old}`\nJetzt gezeigt: `{new}`\n\nMit Absenden wird dem jetzt gezeigten Zertifikat vertraut.",
         "title": "Neues Zertifikat von {name}"
       },
       "migrate": {

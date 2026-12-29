@@ -26,7 +26,7 @@ What the other one has and this one leaves out: a pause button, which writes a 0
 - A number for the maximum charging current. It **writes** the installation's "maximum available current" to the wallbox, the same setting the KEBA app changes. The wallbox keeps it until it is changed again
 - A lock to authorize and deauthorize charging: unlocking starts a charging session, locking stops it. It reads unlocked while a session is open, also when the car has stopped drawing power. If authorization is switched off on the wallbox, it only shows whether a session is open
 - Buttons to refresh, to **restart the wallbox** and, on socket models, to unlock the socket
-- A diagnostics download on the device page, without the password, the RFID tags, the address and the serial number
+- A diagnostics download on the integration's page, without the password, the RFID tags, the address, the serial number and the name you gave the wallbox
 
 Per-phase currents and voltages, session details and other diagnostic entities are disabled by default. Enable them on the device page.
 
@@ -61,7 +61,7 @@ To install by hand, copy `custom_components/keba_kecontact_p40` into your `confi
 - **IP address:** your router shows it. Give the wallbox a fixed address there. Home Assistant must reach the wallbox on HTTPS port 8443.
 - **Password:** it belongs to the wallbox's own `admin` account, not to your KEBA online account.
 - **New address or password:** add the wallbox again with the new values. The existing setup is updated and keeps its entities. If the wallbox rejects the stored password, Home Assistant asks for the new one.
-- **Certificate:** the wallbox signs its own certificate, so nobody vouches for it. The integration remembers the one the wallbox shows at setup (for a setup made before version 5.3: at the first start after the update) and sends the password only to that one. If the wallbox shows another one later, for example after a factory reset, Home Assistant shows both fingerprints and asks before it trusts the new one. If you did not reset or update the wallbox, check its address first.
+- **Certificate:** the wallbox signs its own certificate, so nobody vouches for it. The integration remembers the one the wallbox shows at setup (for a setup made before version 5.3: at the first start after the update) and sends the stored password only to that one. If the wallbox shows another one later, for example after a factory reset, or when you add it again, Home Assistant shows both fingerprints and asks before it trusts the new one. If you did not reset or update the wallbox, check its address first.
 - **RFID tag (optional):** open **Configure** on the integration and enter a tag ID. Unlocking the lock then starts charging with that tag. The wallbox must know the tag, otherwise unlocking fails. Empty the field to start without a tag.
 
 ## Coming from version 4 of this repository

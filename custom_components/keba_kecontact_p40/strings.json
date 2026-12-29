@@ -15,7 +15,7 @@
     "flow_title": "{name}",
     "step": {
       "certificate": {
-        "description": "The wallbox at {host} shows another certificate than the one it was set up with. Nothing was sent to it.\n\nA wallbox makes a new certificate after a factory reset, and may do so after a firmware update. If neither happened, another device may be answering at this address: close this dialog and check the address first.\n\nStored: `{old}`\nShown now: `{new}`\n\nSubmit to trust the certificate shown now.",
+        "description": "The wallbox at {host} shows another certificate than the one stored for {name}. Until you submit, nothing is saved and the stored password is not sent there.\n\nA wallbox makes a new certificate after a factory reset, and may do so after a firmware update. If neither happened, another device may be answering at this address: close this dialog and check the address first.\n\nStored: `{old}`\nShown now: `{new}`\n\nSubmit to trust the certificate shown now.",
         "title": "New certificate of {name}"
       },
       "migrate": {

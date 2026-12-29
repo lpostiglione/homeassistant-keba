@@ -1,6 +1,6 @@
 """Tests for the P40 integration: polling/auth load on the wallbox, config flow, takeover.
 
-Needs: pytest-homeassistant-custom-component.
+Needs: pytest-homeassistant (not next to pytest-homeassistant-custom-component).
 """
 
 import asyncio
@@ -19,14 +19,14 @@ from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError
 from homeassistant.helpers import device_registry as dr, entity_registry as er
 from homeassistant.helpers.discovery_flow import DiscoveryKey
 from homeassistant.helpers.service_info.zeroconf import ZeroconfServiceInfo
-from pytest_homeassistant_custom_component.common import (
+from pytest_homeassistant.common import (
     MockConfigEntry,
     MockModule,
     mock_config_flow,
     mock_integration,
     mock_platform,
 )
-from pytest_homeassistant_custom_component.test_util.aiohttp import AiohttpClientMockResponse
+from pytest_homeassistant.test_util.aiohttp import AiohttpClientMockResponse
 from yarl import URL
 
 from custom_components.keba_kecontact_p40 import (
@@ -327,7 +327,7 @@ async def test_close_logs_out_with_refresh_token(aioclient_mock):
     assert client._access_token is None and client._refresh_token is None
 
 
-# --- coordinator (needs pytest-homeassistant-custom-component for the `hass` fixture) ---
+# --- coordinator (needs pytest-homeassistant for the `hass` fixture) ---
 
 class FakeApi:
     """Stand-in for P40ApiClient: scripted wallbox answers, counts calls."""
@@ -999,8 +999,9 @@ def _old_entry(hass, unique_id="1", **kwargs):
         hass,
         MockModule(
             OLD_DOMAIN,
-            async_setup_entry=AsyncMock(return_value=True),
-            async_unload_entry=AsyncMock(return_value=True),
+            # None, not True: the stand-in has a core domain, and core may no longer return a boolean
+            async_setup_entry=AsyncMock(return_value=None),
+            async_unload_entry=AsyncMock(return_value=None),
         ),
     )
     mock_platform(hass, f"{OLD_DOMAIN}.config_flow")

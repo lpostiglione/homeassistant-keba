@@ -45,7 +45,10 @@ The integration polls every 15 seconds, backs off when the wallbox does not answ
 
 Not tried on a wallbox yet: the "In service" switch, the start and stop buttons (they send what the lock sends), the restart button, the socket unlock button (needs a socket model), starting with an RFID tag, network discovery, a P40 Pro, and an installation with several wallboxes. They follow KEBA's API description. Please [open an issue](https://github.com/lpostiglione/homeassistant-keba/issues) with your model and firmware if one of them does or does not work for you.
 
+<!-- ha-marketplace:exclude-start -->
 ## Install
+
+[![Open your Home Assistant instance and open a repository in the Marketplace.](https://my.home-assistant.io/badges/marketplace_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=lpostiglione&repository=homeassistant-keba&category=integration)
 
 Needs Home Assistant 2026.10 or newer.
 
@@ -55,8 +58,11 @@ Needs Home Assistant 2026.10 or newer.
 If the search does not find it, choose **Custom repositories** there first and add `https://github.com/lpostiglione/homeassistant-keba` as an **Integration**.
 
 To install by hand, copy `custom_components/keba_kecontact_p40` into your `config/custom_components` folder and restart.
+<!-- ha-marketplace:exclude-end -->
 
 ## Set up
+
+[![Open your Home Assistant instance and start setting up a new integration.](https://my.home-assistant.io/badges/config_flow_start.svg)](https://my.home-assistant.io/redirect/config_flow_start/?domain=keba_kecontact_p40)
 
 1. Go to **Settings > Devices & services**. A wallbox that announces itself on your network shows up there as discovered: choose **Add**. Otherwise choose **Add integration** and pick **KEBA P40 Wallbox**.
 2. Enter the wallbox's IP address (filled in for a discovered one) and the password of its local `admin` account.
@@ -98,11 +104,11 @@ If you use it with a UDP model, switch to [dannerph/homeassistant-keba](https://
 ## Development
 
 ```sh
-pip install pytest-homeassistant-custom-component
-# pip takes the newest habluetooth, which the test harness of this Home Assistant cannot patch
-pip install habluetooth -c "$(python -c 'import homeassistant, pathlib; print(pathlib.Path(homeassistant.__file__).parent / "package_constraints.txt")')"
+pip install pytest-homeassistant
 pytest
 ```
+
+Use a fresh environment, or run `pip uninstall pytest-homeassistant-custom-component` first: the two packages provide the same fixtures and do not work side by side.
 
 ## Credits and license
 

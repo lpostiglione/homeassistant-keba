@@ -138,6 +138,7 @@ class P40ApiClient:
         self._username: str | None = None
         self._password: str | None = None
         self._refresh_lock = asyncio.Lock()
+        self._serial: str | None = None  # as /serialnumber reported it
 
     async def close(self) -> None:
         """Log out (revoke our tokens on the wallbox)."""
@@ -149,21 +150,18 @@ class P40ApiClient:
         True if it reports a serial number or a REST API version without a login, as a
         P40 does. Firmware 2.4.0 can answer /serialnumber with HTTP 500, hence both.
         """
-        session = self._session
-        for path, answer in (
-            ("/serialnumber", r'"?\d{6,}"?'),
-            ("/version", r'"?\d+\.\d+\.\d+[\w.+-]*"?'),
-        ):
-            try:
-                async with asyncio.timeout(API_TIMEOUT):
-                    async with session.get(f"{self._base_url}{path}", ssl=self._ssl, allow_redirects=False) as response:
-                        if response.status == 200 and re.fullmatch(
-                            answer, (await response.text()).strip()
-                        ):
-                            return True
-            except aiohttp.ServerFingerprintMismatch as err:
-                raise P40CertificateError(f"The P40 at {self._host} shows another certificate") from err
-        return False
+        if re.fullmatch(r"\d{6,}", await self.reported_serial() or ""):
+            return True
+        try:
+            async with asyncio.timeout(API_TIMEOUT):
+                async with self._session.get(
+                    f"{self._base_url}/version", ssl=self._ssl, allow_redirects=False
+                ) as response:
+                    return response.status == 200 and bool(
+                        re.fullmatch(r'"?\d+\.\d+\.\d+[\w.+-]*"?', (await response.text()).strip())
+                    )
+        except aiohttp.ServerFingerprintMismatch as err:
+            raise P40CertificateError(f"The P40 at {self._host} shows another certificate") from err
 
     async def login(self, username: str = "admin", password: str = "") -> bool:
         """Log in to the wallbox.
@@ -325,11 +323,13 @@ class P40ApiClient:
             return None
 
     async def reported_serial(self) -> str | None:
-        """The serial number the host reports without a login.
+        """The serial number the host reports without a login, asked once.
 
         None when it reports none: firmware 2.4.0 (PKG-1.4.0) can answer with HTTP 500. The
         wallbox list, which needs the login, names it then.
         """
+        if self._serial:  # one answer for every check made with it
+            return self._serial
         try:
             async with asyncio.timeout(API_TIMEOUT):
                 async with self._session.get(
@@ -337,8 +337,11 @@ class P40ApiClient:
                 ) as response:
                     if response.status == 200:
                         # Plain digits, or the same as a JSON string: one form for both
-                        return (await response.text()).strip().strip('"') or None
+                        self._serial = (await response.text()).strip().strip('"') or None
+                        return self._serial
                     _LOGGER.debug("Request to /serialnumber failed with status %s", response.status)
+        except aiohttp.ServerFingerprintMismatch as err:
+            raise P40CertificateError(f"The P40 at {self._host} shows another certificate") from err
         except (asyncio.TimeoutError, aiohttp.ClientError) as err:
             _LOGGER.warning("Error during request to /serialnumber: %s", err)
         return None

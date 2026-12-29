@@ -756,10 +756,11 @@ class SetupApi(FakeApi):
             raise api.P40CertificateError("another certificate")
         return self.p40
 
-    serial_without_login = "1"  # None: as firmware 2.4.0, which names it only after the login
+    serial = "1"
+    serial_without_login = True  # False: as firmware 2.4.0, which names it only after the login
 
     async def reported_serial(self):
-        return self.serial_without_login
+        return self.serial if self.serial_without_login else None
 
     async def login(self, username="admin", password=""):
         SetupApi.logins += 1
@@ -769,10 +770,10 @@ class SetupApi(FakeApi):
         return self.login_ok
 
     async def get_device_info(self):
-        return api.P40DeviceInfo(device_id="1", model="KEBA P40", webconfigurl=BASE)
+        return api.P40DeviceInfo(device_id=self.serial, model="KEBA P40", webconfigurl=BASE)
 
     async def get_wallbox(self, serial_number=None, prefer=None):
-        return {"serialNumber": "1"}
+        return {"serialNumber": self.serial}
 
     async def close(self):
         pass
@@ -898,7 +899,7 @@ async def test_adding_a_wallbox_again_gives_it_the_new_address(
             result["flow_id"], {"host": "wb", "password": "pw"}
         )
         await hass.async_block_till_done()
-    assert (result["type"], result["reason"]) == ("abort", "already_configured")
+    assert (result["type"], result["reason"]) == ("abort", "reconfigure_successful")
     assert entry.data == {"host": "wb", "password": "pw", "fingerprint": FP}
 
 
@@ -918,7 +919,7 @@ async def test_adding_a_wallbox_again_brings_it_back_after_a_rejected_password(
             result["flow_id"], {"host": "wb", "password": "new"}
         )
         await hass.async_block_till_done()
-        assert (result["type"], result["reason"]) == ("abort", "already_configured")
+        assert (result["type"], result["reason"]) == ("abort", "reconfigure_successful")
         assert [e.unique_id for e in hass.config_entries.async_entries(DOMAIN)] == ['"1"']
         assert (entry.data["password"], entry.state) == ("new", ConfigEntryState.LOADED)
         assert not hass.config_entries.flow.async_progress_by_handler(DOMAIN)  # question answered
@@ -1114,6 +1115,16 @@ async def test_flow_keeps_the_serial_number_as_the_old_entry_wrote_it(
     assert result["result"].unique_id == '"1"'  # the moved entities' IDs are made from it
 
 
+async def test_an_ignored_offer_is_no_second_entry_of_a_wallbox(hass, enable_custom_integrations):
+    MockConfigEntry(domain=DOMAIN, unique_id="1", source="ignore").add_to_hass(hass)
+    quoted = MockConfigEntry(domain=DOMAIN, unique_id='"1"', data={"host": "wb"})
+    quoted.add_to_hass(hass)
+    with patch(f"{PKG}.P40ApiClient", SetupApi):
+        assert await hass.config_entries.async_setup(quoted.entry_id)
+        await hass.async_block_till_done()
+        assert await hass.config_entries.async_unload(quoted.entry_id)
+
+
 async def test_a_wallbox_stored_twice_is_polled_by_one_entry(hass, enable_custom_integrations):
     plain = MockConfigEntry(domain=DOMAIN, unique_id="1", data={"host": "wb"})
     quoted = MockConfigEntry(domain=DOMAIN, unique_id='"1"', data={"host": "wb"})
@@ -1203,6 +1214,12 @@ async def test_every_request_of_a_pinned_client_checks_the_certificate(aioclient
         return await send(method, url, **kwargs)
 
     session._request = spy
+    aioclient_mock.get(BASE + "/version", text='"2.5.1"')
+    aioclient_mock.get(BASE + "/serialnumber", status=500)  # is_p40 goes by the version then
+    assert await api.P40ApiClient("wb", session, FP).is_p40()
+    assert len(checks) == 2 and checks[0].fingerprint == checks[1].fingerprint == bytes.fromhex(FP)
+    del checks[:]
+    aioclient_mock.clear_requests()
     aioclient_mock.get(BASE + "/serialnumber", text="1234567")
     aioclient_mock.get(BASE + "/version", text='"2.5.1"')
     aioclient_mock.post(BASE + "/v2/jwt/login", json={"accessToken": "a", "refreshToken": "r"})
@@ -1212,7 +1229,8 @@ async def test_every_request_of_a_pinned_client_checks_the_certificate(aioclient
     assert await client.login(password="pw")
     assert await client._refresh_access_token("a")
     assert await client.get_device_info()
-    assert len(checks) == 6 and all(check is client._ssl for check in checks)
+    # serial number, login, refresh, version, wallbox list
+    assert len(checks) == 5 and all(check is client._ssl for check in checks)
 
     # Another certificate: nothing is sent, and it is not an ordinary failed request
     aioclient_mock.clear_requests()
@@ -1220,7 +1238,7 @@ async def test_every_request_of_a_pinned_client_checks_the_certificate(aioclient
     aioclient_mock.get(BASE + "/serialnumber", exc=changed)
     aioclient_mock.get(BASE + "/v2/wallboxes/1", exc=changed)
     with pytest.raises(api.P40CertificateError):
-        await client.is_p40()
+        await api.P40ApiClient("wb", session, FP).is_p40()
     with pytest.raises(api.P40AuthError):  # what polling and commands already turn into a question
         await client.get_wallbox_state("1")
     await session.close()
@@ -1345,12 +1363,26 @@ async def test_an_announcement_changes_nothing_about_a_wallbox_that_is_set_up(
         result = await _discover(hass, alias="no serial number")
         assert (result["type"], result["reason"]) == ("abort", "invalid_discovery")
         # the wallbox at the announced address is another one than announced: one that is set up
-        result = await _discover(hass, serialnumber="2")
-        result = await hass.config_entries.flow.async_configure(
-            result["flow_id"], {"host": "192.0.2.7", "password": "other"}
-        )
-        assert (result["type"], result["reason"]) == ("abort", "unique_id_mismatch")
-        assert entry.data == NEW_ENTRY
+        for names_itself, logins in ((True, 0), (False, 1)):  # no password to it, if it says so
+            with (
+                patch.object(SetupApi, "serial_without_login", names_itself),
+                patch.object(SetupApi, "logins", 0),
+            ):
+                result = await _discover(hass, serialnumber="2")
+                result = await hass.config_entries.flow.async_configure(
+                    result["flow_id"], {"host": "192.0.2.7", "password": "other"}
+                )
+                assert (result["type"], result["reason"]) == ("abort", "unique_id_mismatch")
+                assert (entry.data, SetupApi.logins) == (NEW_ENTRY, logins)
+        # a wallbox its owner chose to ignore is not offered again, and is in nobody's way
+        MockConfigEntry(domain=DOMAIN, unique_id="5", source="ignore").add_to_hass(hass)
+        assert (await _discover(hass, serialnumber="5"))["reason"] == "already_configured"
+        with patch.object(SetupApi, "serial", "6"):
+            result = await _discover(hass, serialnumber="6")
+            result = await hass.config_entries.flow.async_configure(
+                result["flow_id"], {"host": "192.0.2.7", "password": "pw"}
+            )
+        assert (result["type"], result["result"].unique_id) == ("create_entry", "6")
         # an address the client cannot use
         v6 = _announcement(serialnumber="3")
         v6.ip_address = ip_address("2001:db8::7")
@@ -1380,9 +1412,10 @@ async def test_an_offer_that_waits_does_not_block_adding_the_wallbox_by_hand(
 @pytest.mark.parametrize(
     ("host", "serial_without_login", "logins_before_the_question"),
     [
-        ("wb", "1", 0),  # the address it is set up at
-        ("new", "1", 0),  # a new address, where it names itself
-        ("new", None, 1),  # a new address, where it names itself only after the login
+        ("wb", True, 0),  # the address it is set up at
+        ("wb", False, 0),
+        ("new", True, 0),  # a new address, where it names itself
+        ("new", False, 1),  # a new address, where it names itself only after the login
     ],
 )
 async def test_adding_a_wallbox_again_does_not_replace_its_certificate_without_asking(
@@ -1409,7 +1442,7 @@ async def test_adding_a_wallbox_again_does_not_replace_its_certificate_without_a
         assert (SetupApi.logins, entry.data) == (logins_before_the_question, NEW_ENTRY)
         result = await hass.config_entries.flow.async_configure(result["flow_id"], {})
         await hass.async_block_till_done()
-    assert (result["type"], result["reason"]) == ("abort", "already_configured")
+    assert (result["type"], result["reason"]) == ("abort", "reconfigure_successful")
     assert entry.data == {"host": host, "password": "new", "fingerprint": OTHER_FP}
 
 
@@ -1463,3 +1496,91 @@ async def test_diagnostics_show_the_readings_and_none_of_the_secrets(
     assert await async_get_config_entry_diagnostics(hass, entry) == {
         "state": "not_loaded", "data": report["data"], "options": report["options"]
     }
+
+
+async def test_a_certificate_is_accepted_for_the_wallbox_the_form_named_only(
+    no_setup, hass, enable_custom_integrations, certificate
+):
+    third = "ef" * 32
+    one = MockConfigEntry(domain=DOMAIN, unique_id="1", title="One", data=NEW_ENTRY)
+    two = MockConfigEntry(
+        domain=DOMAIN, unique_id="2", title="Two",
+        data={"host": "b", "password": "pw", "fingerprint": third},
+    )
+    one.add_to_hass(hass)
+    two.add_to_hass(hass)
+    certificate.return_value = OTHER_FP
+    with (
+        patch(f"{PKG}.config_flow.P40ApiClient", SetupApi),
+        patch.object(SetupApi, "certificate", OTHER_FP),
+        patch.object(SetupApi, "serial", "2"),  # wallbox 2 answers at the address of wallbox 1
+        patch.object(SetupApi, "logins", 0),
+    ):
+        result = await _start_flow(hass)
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"], {"host": "wb", "password": "new"}
+        )
+        asked = []
+        while result.get("step_id") == "certificate":
+            asked.append((result["description_placeholders"]["name"],
+                          result["description_placeholders"]["old"], SetupApi.logins))
+            result = await hass.config_entries.flow.async_configure(result["flow_id"], {})
+        await hass.async_block_till_done()
+    # each one's own stored certificate was shown before its turn, and no login before both
+    assert sorted(asked) == [("One", FP, 0), ("Two", third, 0)]
+    assert (result["type"], result["reason"]) == ("abort", "reconfigure_successful")
+    assert one.data == NEW_ENTRY
+    assert two.data == {"host": "wb", "password": "new", "fingerprint": OTHER_FP}
+
+
+async def test_an_entry_stored_while_a_flow_logs_in_keeps_its_certificate(
+    no_setup, hass, enable_custom_integrations, certificate
+):
+    class Racing(SetupApi):
+        async def login(self, username="admin", password=""):
+            if not hass.config_entries.async_entries(DOMAIN):  # another flow got there first
+                MockConfigEntry(domain=DOMAIN, unique_id="1", data=NEW_ENTRY).add_to_hass(hass)
+            return await super().login(username, password)
+
+    certificate.return_value = OTHER_FP
+    with (
+        patch(f"{PKG}.config_flow.P40ApiClient", Racing),
+        patch.object(SetupApi, "certificate", OTHER_FP),
+    ):
+        result = await _start_flow(hass)
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"], {"host": "new", "password": "new"}
+        )
+    assert (result["type"], result["step_id"]) == ("form", "certificate")
+    (entry,) = hass.config_entries.async_entries(DOMAIN)
+    assert entry.data == NEW_ENTRY
+
+
+async def test_two_forms_to_move_one_old_entry_make_one_entry(
+    no_setup, hass, enable_custom_integrations
+):
+    _old_entry(hass, unique_id='"1"')
+    with patch(f"{PKG}.config_flow.P40ApiClient", SetupApi):
+        forms = []
+        for _ in range(2):
+            result = await _start_flow(hass)
+            forms.append(await hass.config_entries.flow.async_configure(
+                result["flow_id"], {"host": "wb", "password": "pw"}
+            ))
+        assert [form["step_id"] for form in forms] == ["migrate", "migrate"]
+        first = await hass.config_entries.flow.async_configure(forms[0]["flow_id"], {})
+        second = await hass.config_entries.flow.async_configure(forms[1]["flow_id"], {})
+    assert first["type"] == "create_entry"
+    assert (second["type"], second["reason"]) == ("abort", "already_configured")
+    assert len(hass.config_entries.async_entries(DOMAIN)) == 1
+
+
+async def test_the_serial_number_is_asked_once_for_every_check_made_with_it(aioclient_mock):
+    client = api.P40ApiClient("wb", aioclient_mock.create_session(asyncio.get_running_loop()), FP)
+    aioclient_mock.get(BASE + "/serialnumber", text="1234567")
+    assert await client.is_p40()
+    aioclient_mock.clear_requests()
+    aioclient_mock.get(BASE + "/serialnumber", status=500)  # as a wallbox can, a moment later
+    assert await client.reported_serial() == "1234567"
+    assert _calls(aioclient_mock, "GET", "/serialnumber") == []
+    await client._session.close()

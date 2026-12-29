@@ -2,7 +2,7 @@
 
 import logging
 
-from homeassistant.config_entries import ConfigEntry, ConfigEntryState
+from homeassistant.config_entries import SOURCE_IGNORE, ConfigEntry, ConfigEntryState
 from homeassistant.const import CONF_HOST, CONF_PASSWORD, Platform
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryError, ConfigEntryNotReady
@@ -100,9 +100,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     host = entry.data[CONF_HOST]
     # An earlier version could store one wallbox with and without quotes around its serial
     # number. Only one of the two may poll it.
-    if entry.unique_id != bare(entry.unique_id) and hass.config_entries.async_entry_for_domain_unique_id(
-        DOMAIN, bare(entry.unique_id)
-    ):
+    twin = hass.config_entries.async_entry_for_domain_unique_id(DOMAIN, bare(entry.unique_id))
+    if entry.unique_id != bare(entry.unique_id) and twin and twin.source != SOURCE_IGNORE:
         raise ConfigEntryError("This wallbox has a second entry. Remove one of the two.")
 
     fingerprint = entry.data.get(CONF_FINGERPRINT)

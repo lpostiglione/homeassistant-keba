@@ -1,11 +1,12 @@
 {
   "config": {
     "abort": {
-      "already_configured": "This charging station is already set up. It now uses the address and password you entered.",
+      "already_configured": "This charging station is already set up.",
       "already_in_progress": "The setup of this charging station is already in progress.",
       "certificate_accepted": "The new certificate was saved.",
       "invalid_discovery": "The announcement names no serial number.",
       "reauth_successful": "The new password was saved.",
+      "reconfigure_successful": "The charging station now uses the address and password you entered.",
       "unique_id_mismatch": "This address now belongs to a different charging station."
     },
     "error": {
@@ -29,7 +30,7 @@
         "data_description": {
           "password": "The password of the wallbox's local admin account."
         },
-        "description": "The wallbox at {host} rejected the stored password. Enter the current one.",
+        "description": "Home Assistant can no longer log in to the wallbox at {host}. Enter the current password.",
         "title": "Password of {name}"
       },
       "user": {

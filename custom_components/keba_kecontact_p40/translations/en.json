@@ -12,7 +12,7 @@
     },
     "step": {
       "migrate": {
-        "description": "{name} is set up in the old Keba integration (version 4 or older of this repository). Submit to move its device and its {entities} entities to this integration and to remove the old entry. They keep their IDs, names, areas and history.\n\nTo start from scratch instead, close this dialog, remove the old entry and add the wallbox again.",
+        "description": "{name} is set up in the old Keba integration (version 4 or older of this repository). Submit to move its device and its {entities} entities to this integration and to remove the old entry. They keep their IDs, names, areas and history. The sensors \"RFID class\" and \"Cable plugged on charging station\" are not moved: a P40 has no value for them.\n\nTo start from scratch instead, close this dialog, remove the old entry and add the wallbox again.",
         "title": "Move {name} here"
       },
       "reauth_confirm": {

@@ -12,7 +12,7 @@
     },
     "step": {
       "migrate": {
-        "description": "{name} ist in der alten Keba-Integration eingerichtet (Version 4 oder älter dieses Repositorys). Absenden, um das Gerät und seine {entities} Entitäten in diese Integration zu übernehmen und den alten Eintrag zu entfernen. Sie behalten ihre IDs, Namen, Bereiche und ihren Verlauf.\n\nUm stattdessen neu zu beginnen: diesen Dialog schließen, den alten Eintrag entfernen und die Wallbox erneut hinzufügen.",
+        "description": "{name} ist in der alten Keba-Integration eingerichtet (Version 4 oder älter dieses Repositorys). Absenden, um das Gerät und seine {entities} Entitäten in diese Integration zu übernehmen und den alten Eintrag zu entfernen. Sie behalten ihre IDs, Namen, Bereiche und ihren Verlauf. Die Sensoren „RFID class“ und „Cable plugged on charging station“ werden nicht übernommen: Eine P40 hat dafür keinen Wert.\n\nUm stattdessen neu zu beginnen: diesen Dialog schließen, den alten Eintrag entfernen und die Wallbox erneut hinzufügen.",
         "title": "{name} hierher übernehmen"
       },
       "reauth_confirm": {

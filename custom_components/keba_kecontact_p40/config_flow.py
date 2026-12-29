@@ -9,6 +9,7 @@ from typing import Any
 import voluptuous as vol
 
 from homeassistant.config_entries import (
+    SOURCE_REAUTH,
     ConfigEntry,
     ConfigFlow,
     ConfigFlowResult,
@@ -25,7 +26,7 @@ from homeassistant.helpers.selector import (
     TextSelectorType,
 )
 
-from .const import CONF_RFID, CONF_TAKE_OVER, DOMAIN, OLD_DOMAIN
+from .const import CONF_RFID, CONF_TAKE_OVER, DOMAIN, OLD_DOMAIN, REMOVED_ENTITIES, bare
 from .p40_api import P40ApiClient, P40AuthError
 
 _LOGGER = logging.getLogger(__name__)
@@ -73,6 +74,7 @@ class KebaP40ConfigFlow(ConfigFlow, domain=DOMAIN):
 
     _data: dict[str, Any]  # the host and password the user entered, once they were checked
     _title = ""
+    _old_entry_id = ""  # the old entry the migrate form named
 
     async def _validate(
         self, data: Mapping[str, Any], errors: dict[str, str]
@@ -86,6 +88,12 @@ class KebaP40ConfigFlow(ConfigFlow, domain=DOMAIN):
             errors["base"] = "cannot_connect"
         return None
 
+    def _entry_of(self, serial: str) -> ConfigEntry | None:
+        """Return the entry already set up for this wallbox."""
+        return next(
+            (e for e in self._async_current_entries() if bare(e.unique_id) == serial), None
+        )
+
     def _old_entry(self) -> ConfigEntry | None:
         """Return the entry that version 4 or older of this integration made for this wallbox."""
         return next(
@@ -93,7 +101,7 @@ class KebaP40ConfigFlow(ConfigFlow, domain=DOMAIN):
                 entry
                 for entry in self.hass.config_entries.async_entries(OLD_DOMAIN)
                 if entry.data.get("device_type") == "p40"
-                and entry.unique_id == self.unique_id
+                and bare(entry.unique_id) == bare(self.unique_id)
                 and not entry.disabled_by  # a disabled entry stays as its owner left it
             ),
             None,
@@ -105,9 +113,15 @@ class KebaP40ConfigFlow(ConfigFlow, domain=DOMAIN):
         """Handle the initial step."""
         errors: dict[str, str] = {}
         if user_input is not None and (info := await self._validate(user_input, errors)):
+            if existing := self._entry_of(info["unique_id"]):
+                # Adding a wallbox again is how it gets a new address. It is set up again
+                # whatever its state, which also answers an open question for the password.
+                for flow in existing.async_get_active_flows(self.hass, {SOURCE_REAUTH}):
+                    self.hass.config_entries.flow.async_abort(flow["flow_id"])
+                return self.async_update_reload_and_abort(
+                    existing, data_updates=user_input, reason="already_configured"
+                )
             await self.async_set_unique_id(info["unique_id"])
-            # Adding a wallbox again is how it gets a new address
-            self._abort_if_unique_id_configured(updates=user_input)
             self._data, self._title = user_input, info["title"]
             return await self.async_step_migrate()
 
@@ -123,19 +137,26 @@ class KebaP40ConfigFlow(ConfigFlow, domain=DOMAIN):
         Nothing the old entry stored (address, password, RFID tag) is read. Setting up the
         new entry moves the old one's device and entities, and removes it.
         """
-        old = self._old_entry()
-        if old is None:
+        if user_input is None:
+            old = self._old_entry()
+            self._old_entry_id = old.entry_id if old else ""
+        else:
+            # The entry the form named, never one that took its place meanwhile
+            old = self.hass.config_entries.async_get_entry(self._old_entry_id)
+        if old is None or old.disabled_by:
             return self.async_create_entry(title=self._title, data=self._data)
         if user_input is None:
-            entities = er.async_entries_for_config_entry(
-                er.async_get(self.hass), old.entry_id
-            )
+            dropped = tuple(f"-{key}" for _, key in REMOVED_ENTITIES)
+            kept = [
+                entity
+                for entity in er.async_entries_for_config_entry(
+                    er.async_get(self.hass), old.entry_id
+                )
+                if not entity.unique_id.endswith(dropped)
+            ]
             return self.async_show_form(
                 step_id="migrate",
-                description_placeholders={
-                    "name": old.title,
-                    "entities": str(len(entities)),
-                },
+                description_placeholders={"name": old.title, "entities": str(len(kept))},
             )
         return self.async_create_entry(
             title=old.title, data={**self._data, CONF_TAKE_OVER: old.entry_id}
@@ -156,8 +177,8 @@ class KebaP40ConfigFlow(ConfigFlow, domain=DOMAIN):
         if user_input is not None and (
             info := await self._validate({**entry.data, **user_input}, errors)
         ):
-            await self.async_set_unique_id(info["unique_id"])
-            self._abort_if_unique_id_mismatch()
+            if info["unique_id"] != bare(entry.unique_id):
+                return self.async_abort(reason="unique_id_mismatch")
             return self.async_update_reload_and_abort(entry, data_updates=user_input)
 
         return self.async_show_form(

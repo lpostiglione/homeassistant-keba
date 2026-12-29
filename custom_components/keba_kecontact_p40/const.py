@@ -9,3 +9,12 @@ OLD_DOMAIN = "keba"
 CONF_RFID = "rfid"
 # In the entry's data until its first setup: the ID of the old entry the user chose to move here
 CONF_TAKE_OVER = "take_over"
+
+# Entities of earlier versions that never showed a value of their own: (platform, key)
+REMOVED_ENTITIES = (("sensor", "RFID class"), ("binary_sensor", "Plug_charging_station"))
+
+
+def bare(serial: str | None) -> str:
+    """A stored serial number without quotes: a wallbox that answers with a JSON string had
+    them kept around it by earlier versions."""
+    return (serial or "").strip('"')

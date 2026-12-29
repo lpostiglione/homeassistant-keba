@@ -9,7 +9,7 @@ from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
 from homeassistant.helpers import device_registry as dr, entity_registry as er
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
-from .const import CONF_TAKE_OVER, DOMAIN, OLD_DOMAIN
+from .const import CONF_TAKE_OVER, DOMAIN, OLD_DOMAIN, REMOVED_ENTITIES, bare
 from .p40_api import P40ApiClient, P40AuthError
 from .p40_charging_station import P40ChargingStation
 
@@ -23,9 +23,6 @@ PLATFORMS = [
     Platform.SENSOR,
 ]
 
-# Entities of earlier versions that never showed a value of their own: (platform, key)
-REMOVED_ENTITIES = (("sensor", "RFID class"), ("binary_sensor", "Plug_charging_station"))
-
 
 async def _async_take_over_old_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
     """Move this wallbox here from the old entry the user chose to move, once.
@@ -37,7 +34,7 @@ async def _async_take_over_old_entry(hass: HomeAssistant, entry: ConfigEntry) ->
     if (
         old is not None
         and old.domain == OLD_DOMAIN
-        and old.unique_id == entry.unique_id
+        and bare(old.unique_id) == bare(entry.unique_id)
         and old.data.get("device_type") == "p40"
         and not old.disabled_by  # a disabled entry stays as its owner left it
     ):
@@ -114,7 +111,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         device_info = await api_client.get_device_info()
         if not device_info:
             raise ConfigEntryNotReady(f"Failed to get device info from P40 at {host}")
-        if device_info.device_id != entry.unique_id:
+        if device_info.device_id != bare(entry.unique_id):
             raise ConfigEntryNotReady(
                 f"{host} is wallbox {device_info.device_id}, not {entry.unique_id}"
             )
@@ -123,6 +120,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         if not wallbox:
             raise ConfigEntryNotReady(f"No wallbox found on P40 at {host}")
         serial_number = wallbox.get("serialNumber", device_info.device_id)
+        device_info.device_id = entry.unique_id  # as stored: the entities' IDs are made from it
 
         # Only now that the login works and this is the same wallbox, and before the
         # first poll, so that two integrations never poll it side by side.

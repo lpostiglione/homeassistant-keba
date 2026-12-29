@@ -157,11 +157,14 @@ class P40ApiClient:
                     status = response.status
                     if status == 200:
                         data = await response.json()
-                        self._access_token = data.get("accessToken")
-                        self._refresh_token = data.get("refreshToken")
-                        return True
+                        tokens = data if isinstance(data, dict) else {}
+                        self._access_token = tokens.get("accessToken")
+                        self._refresh_token = tokens.get("refreshToken")
+                        if self._access_token:  # a 200 without a token is no login
+                            return True
         except (asyncio.TimeoutError, aiohttp.ClientError, ValueError) as err:
-            _LOGGER.warning("Login to the P40 at %s failed: %r", self._host, err)
+            # Only its type: an answer that cannot be decoded carries the tokens in the error
+            _LOGGER.warning("Login to the P40 at %s failed: %s", self._host, type(err).__name__)
             return False
         # 401 is the wallbox's documented answer to a wrong password. Anything else (the nginx
         # rate limit 503, a 5xx) can pass by itself.
@@ -295,7 +298,8 @@ class P40ApiClient:
             async with asyncio.timeout(API_TIMEOUT):
                 async with session.get(url, ssl=False) as response:
                     if response.status == 200:
-                        serial_number = (await response.text()).strip()
+                        # Plain digits, or the same as a JSON string: one form for both
+                        serial_number = (await response.text()).strip().strip('"') or None
                     else:
                         _LOGGER.debug(
                             "Request to /serialnumber failed with status %s, "
@@ -323,31 +327,34 @@ class P40ApiClient:
         except (asyncio.TimeoutError, aiohttp.ClientError, ValueError) as err:
             _LOGGER.warning("Error during request to /version: %s", err)
 
-        # Get wallbox info to get model and (optionally) the serial number fallback
-        wallboxes_response = await self._request("GET", "/v2/wallboxes")
-        wallboxes: list = []
-        if isinstance(wallboxes_response, dict):
-            wallboxes = wallboxes_response.get("wallboxes", []) or []
-        elif isinstance(wallboxes_response, list):
-            wallboxes = wallboxes_response
-
-        model = ""
-        if wallboxes:
-            model = wallboxes[0].get("model", "")
-            if not serial_number:
-                serial_number = wallboxes[0].get("serialNumber") or None
-
-        if not serial_number:
-            _LOGGER.error(
-                "Unable to determine device serial number from /serialnumber or /v2/wallboxes"
-            )
+        # The host's wallbox, from a request that needs the login: its model, and its serial
+        # number where /serialnumber gave none. Without it this is no usable connection.
+        own = self._own_wallbox(await self._request("GET", "/v2/wallboxes"), serial_number)
+        serial_number = serial_number or (own or {}).get("serialNumber")
+        if not own or not serial_number:
+            _LOGGER.warning("The P40 at %s does not list its own wallbox", self._host)
             return None
 
         return P40DeviceInfo(
-            device_id=serial_number,
-            model=model or "KEBA P40",
+            device_id=str(serial_number),
+            model=own.get("model") or "KEBA P40",
             sw_version=version,
             webconfigurl=f"https://{self._host}:8443",
+        )
+
+    @staticmethod
+    def _own_wallbox(response: Any, serial_number: str | None) -> dict | None:
+        """The host's wallbox in its answer to /v2/wallboxes: the only one, or the one with
+        its serial number. Among several, none rather than a guess: commands go to it."""
+        # A dict with the list under 'wallboxes', or the list itself
+        wallboxes = response.get("wallboxes") if isinstance(response, dict) else response
+        if not wallboxes or not isinstance(wallboxes, list):
+            return None
+        if len(wallboxes) == 1:
+            return wallboxes[0]
+        return next(
+            (w for w in wallboxes if serial_number and str(w.get("serialNumber")) == serial_number),
+            None,
         )
 
     async def get_wallbox(
@@ -361,16 +368,7 @@ class P40ApiClient:
         if serial_number:
             return await self._request("GET", f"/v2/wallboxes/{serial_number}")
 
-        response = await self._request("GET", "/v2/wallboxes")
-        # A dict with the list under 'wallboxes', or the list itself
-        wallboxes = response.get("wallboxes") if isinstance(response, dict) else response
-        if not wallboxes or not isinstance(wallboxes, list):
-            _LOGGER.warning("The P40 at %s lists no wallbox", self._host)
-            return None
-        if len(wallboxes) == 1:
-            return wallboxes[0]
-        own = str(prefer).strip('"')  # /serialnumber can answer with quotes around the number
-        return next((w for w in wallboxes if str(w.get("serialNumber")) == own), None)
+        return self._own_wallbox(await self._request("GET", "/v2/wallboxes"), prefer)
 
     async def get_wallbox_state(self, serial_number: str) -> P40WallboxState | None:
         """Get current wallbox state."""

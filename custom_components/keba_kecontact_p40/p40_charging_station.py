@@ -375,12 +375,20 @@ class P40ChargingStation:
 
     async def restart(self) -> None:
         """Reboot the wallbox. Note: when its REST API is already failing this is refused too."""
-        if not await self._api.reboot():
+        if not await self._send(self._api.reboot()):
             raise HomeAssistantError("The wallbox did not accept the restart request")
+
+    async def _send(self, request) -> bool:
+        """Send a command. A rejected password asks for the new one, also with polling off."""
+        try:
+            return await request
+        except P40AuthError:
+            self.coordinator.config_entry.async_start_reauth(self.coordinator.hass)
+            raise
 
     async def _command(self, request, what: str) -> None:
         """Send a command, re-read the wallbox either way, raise if it was not accepted."""
-        accepted = await request
+        accepted = await self._send(request)
         await self._refresh(force=True)
         if not accepted:
             raise HomeAssistantError(f"The wallbox did not accept the request to {what}")

@@ -41,6 +41,14 @@ async def _async_take_over_old_entry(hass: HomeAssistant, entry: ConfigEntry) ->
     if old is None:
         return
 
+    dev_reg, ent_reg = dr.async_get(hass), er.async_get(hass)
+    if dr.async_entries_for_config_entry(dev_reg, entry.entry_id):
+        # Set up on its own before (the old entry was disabled then); nothing to move.
+        _LOGGER.warning(
+            "%s is also set up in the old Keba integration; remove it there", old.title
+        )
+        return
+
     _LOGGER.info("Taking over %s from the old Keba integration", old.title)
     if old.state is ConfigEntryState.LOADED:
         if not await hass.config_entries.async_unload(old.entry_id):
@@ -53,7 +61,6 @@ async def _async_take_over_old_entry(hass: HomeAssistant, entry: ConfigEntry) ->
         pref_disable_new_entities=old.pref_disable_new_entities,
         pref_disable_polling=old.pref_disable_polling,
     )
-    dev_reg, ent_reg = dr.async_get(hass), er.async_get(hass)
     for entity in er.async_entries_for_config_entry(ent_reg, old.entry_id):
         unique_id = entity.unique_id.replace(f"{OLD_DOMAIN}-", f"{DOMAIN}-", 1)
         if ent_reg.async_get_entity_id(entity.domain, DOMAIN, unique_id):
@@ -91,6 +98,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     api_client = P40ApiClient(host)
     try:
+        if not await api_client.is_p40():  # before the password goes to it
+            raise ConfigEntryNotReady(f"{host} does not answer like a P40")
         if not await api_client.login(password=entry.data.get(CONF_PASSWORD, "")):
             raise ConfigEntryNotReady(f"Failed to authenticate with P40 at {host}")
 
@@ -103,7 +112,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 f"{host} is wallbox {device_info.device_id}, not {entry.unique_id}"
             )
 
-        wallbox = await api_client.get_wallbox()
+        wallbox = await api_client.get_wallbox(prefer=device_info.device_id)
         if not wallbox:
             raise ConfigEntryNotReady(f"No wallbox found on P40 at {host}")
         serial_number = wallbox.get("serialNumber", device_info.device_id)

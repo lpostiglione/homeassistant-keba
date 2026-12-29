@@ -16,6 +16,7 @@ from pytest_homeassistant_custom_component.common import (
     mock_integration,
     mock_platform,
 )
+from pytest_homeassistant_custom_component.test_util.aiohttp import AiohttpClientMockResponse
 from yarl import URL
 
 from custom_components.keba_kecontact_p40 import (
@@ -69,7 +70,12 @@ def test_split_sessions_picks_active_and_last_closed():
 @pytest.mark.asyncio
 async def test_concurrent_refreshes_hit_the_wallbox_once(aioclient_mock):
     client = _client(aioclient_mock)
-    aioclient_mock.post(BASE + "/v2/jwt/refresh", json={"accessToken": "new"})
+
+    async def answer_later(method, url, data):
+        await asyncio.sleep(0)  # the second refresh must arrive while the first is in flight
+        return AiohttpClientMockResponse(method, url, json={"accessToken": "new"})
+
+    aioclient_mock.post(BASE + "/v2/jwt/refresh", side_effect=answer_later)
     results = await asyncio.gather(
         client._refresh_access_token("old"), client._refresh_access_token("old")
     )
@@ -100,6 +106,38 @@ async def test_rejected_refresh_token_logs_in_again(aioclient_mock):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("serial", "version", "expected"),
+    [
+        ((200, '"12345678"'), None, True),
+        ((500, "Internal Server Error"), (200, '"2.5.0"'), True),  # firmware 2.4.0
+        ((200, "<html>Sign in</html>"), (200, "<html>Sign in</html>"), False),
+        ((401, ""), (401, ""), False),
+        ((404, ""), (404, ""), False),
+    ],
+)
+async def test_is_p40_reads_the_answer_not_only_the_status(
+    aioclient_mock, serial, version, expected
+):
+    client = _client(aioclient_mock)
+    for path, answer in (("/serialnumber", serial), ("/version", version)):
+        if answer:
+            aioclient_mock.get(BASE + path, status=answer[0], text=answer[1])
+    assert await client.is_p40() is expected
+    await client._session.close()
+
+
+async def test_get_wallbox_prefers_the_serial_it_is_given(aioclient_mock):
+    client = _client(aioclient_mock)
+    aioclient_mock.get(
+        BASE + "/v2/wallboxes", json={"wallboxes": [{"serialNumber": "1"}, {"serialNumber": "2"}]}
+    )
+    assert (await client.get_wallbox(prefer="2"))["serialNumber"] == "2"
+    assert (await client.get_wallbox(prefer="9"))["serialNumber"] == "1"
+    assert (await client.get_wallbox())["serialNumber"] == "1"
+    await client._session.close()
+
+
 async def test_close_logs_out_with_refresh_token(aioclient_mock):
     client = _client(aioclient_mock)
     aioclient_mock.post(BASE + "/v2/jwt/logout", json={"acceptStatus": "ACCEPTED"})
@@ -209,7 +247,7 @@ class SetupApi(FakeApi):
     async def get_device_info(self):
         return api.P40DeviceInfo(device_id="1", model="KEBA P40", webconfigurl=BASE)
 
-    async def get_wallbox(self, serial_number=None):
+    async def get_wallbox(self, serial_number=None, prefer=None):
         return {"serialNumber": "1"}
 
     async def close(self):
@@ -327,24 +365,53 @@ async def test_flow_does_not_offer_a_disabled_old_entry(hass, enable_custom_inte
     assert (result["type"], result["step_id"]) == ("form", "user")
 
 
+async def test_migrate_form_does_not_move_an_entry_disabled_meanwhile(
+    hass, enable_custom_integrations
+):
+    old = _old_entry(hass)
+    result = await _start_flow(hass)
+    assert result["step_id"] == "migrate"
+    await hass.config_entries.async_set_disabled_by(old.entry_id, ConfigEntryDisabler.USER)
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], {})
+    assert (result["type"], result["step_id"]) == ("form", "user")
+
+
+async def test_migrate_asks_for_host_and_password_when_the_stored_ones_fail(
+    no_setup, hass, enable_custom_integrations
+):
+    _old_entry(hass)
+    with patch(f"{PKG}.config_flow.P40ApiClient", SetupApi):
+        result = await _start_flow(hass)
+        with patch.object(SetupApi, "login_ok", False):
+            result = await hass.config_entries.flow.async_configure(result["flow_id"], {})
+        assert (result["step_id"], result["errors"]) == ("user", {"base": "cannot_connect"})
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"], {"host": "wb", "password": "new"}
+        )
+    assert result["type"] == "create_entry"
+    assert (result["result"].unique_id, result["result"].data["password"]) == ("1", "new")
+
+
 async def test_migrate_form_only_moves_the_entry_it_named(
     no_setup, hass, enable_custom_integrations
 ):
     _old_entry(hass)
     _old_entry(hass, unique_id="2")
-    first, second = await _start_flow(hass), await _start_flow(hass)  # both name wallbox 1
-    result = await hass.config_entries.flow.async_configure(first["flow_id"], {})
-    assert result["result"].unique_id == "1"
-    result = await hass.config_entries.flow.async_configure(second["flow_id"], {})
+    with patch(f"{PKG}.config_flow.P40ApiClient", SetupApi):
+        first, second = await _start_flow(hass), await _start_flow(hass)  # both name wallbox 1
+        result = await hass.config_entries.flow.async_configure(first["flow_id"], {})
+        assert result["result"].unique_id == "1"
+        result = await hass.config_entries.flow.async_configure(second["flow_id"], {})
     assert (result["type"], result["reason"]) == ("abort", "already_configured")
     assert [e.unique_id for e in hass.config_entries.async_entries(DOMAIN)] == ["1"]
 
 
 async def test_flow_offers_to_move_the_old_entry(no_setup, hass, enable_custom_integrations):
     _old_entry(hass)
-    result = await _start_flow(hass)
-    assert (result["type"], result["step_id"]) == ("form", "migrate")
-    result = await hass.config_entries.flow.async_configure(result["flow_id"], {})
+    with patch(f"{PKG}.config_flow.P40ApiClient", SetupApi):
+        result = await _start_flow(hass)
+        assert (result["type"], result["step_id"]) == ("form", "migrate")
+        result = await hass.config_entries.flow.async_configure(result["flow_id"], {})
     entry = result["result"]
     assert entry.data == {"host": "wb", "password": "pw"}
     assert (entry.unique_id, entry.options) == ("1", {"rfid": "abc"})
@@ -387,10 +454,11 @@ async def test_setup_takes_over_old_entry_and_keeps_entity_ids(
     assert new.pref_disable_polling
     # the same entities, by unique ID, that the combined integration created for a P40
     created = {
-        (e.domain, e.unique_id.removeprefix(f"{DOMAIN}-1-"))
-        for e in er.async_entries_for_config_entry(ent_reg, new.entry_id)
+        (e.domain, e.unique_id) for e in er.async_entries_for_config_entry(ent_reg, new.entry_id)
     }
-    assert created == {(d, key) for d, keys in OLD_P40_ENTITIES.items() for key in keys}
+    assert created == {
+        (d, f"{DOMAIN}-1-{key}") for d, keys in OLD_P40_ENTITIES.items() for key in keys
+    }
     assert all(e.device_id == device.id for e in ent_reg.entities.values())
     assert await hass.config_entries.async_unload(new.entry_id)
 
@@ -416,3 +484,24 @@ async def test_setup_leaves_the_old_entry_alone_until_the_wallbox_is_confirmed(
 
     assert old.state is ConfigEntryState.LOADED
     assert ent_reg.async_get(power.entity_id).platform == OLD_DOMAIN
+
+
+async def test_setup_moves_nothing_onto_a_wallbox_already_set_up_here(
+    hass, enable_custom_integrations, old_integration_loadable
+):
+    """The old entry was disabled when this one was made, and is enabled again now."""
+    old = _old_entry(hass)
+    assert await hass.config_entries.async_setup(old.entry_id)
+    dev_reg = dr.async_get(hass)
+    dev_reg.async_get_or_create(config_entry_id=old.entry_id, identifiers={(OLD_DOMAIN, "1")})
+    new = MockConfigEntry(domain=DOMAIN, unique_id="1", data={"host": "wb", "password": "pw"})
+    new.add_to_hass(hass)
+    dev_reg.async_get_or_create(config_entry_id=new.entry_id, identifiers={(DOMAIN, "1")})
+
+    with patch(f"{PKG}.P40ApiClient", SetupApi):
+        assert await hass.config_entries.async_setup(new.entry_id)
+        await hass.async_block_till_done()
+
+    assert old.state is ConfigEntryState.LOADED
+    assert len(dev_reg.devices) == 2
+    assert await hass.config_entries.async_unload(new.entry_id)

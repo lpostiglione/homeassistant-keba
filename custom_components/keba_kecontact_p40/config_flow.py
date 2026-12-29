@@ -99,7 +99,7 @@ class KebaP40ConfigFlow(ConfigFlow, domain=DOMAIN):
         """
         # The entry the form named, never another one that became eligible meanwhile.
         old = self.hass.config_entries.async_get_entry(self._old_entry_id)
-        if old is None:
+        if old is None or old.disabled_by:
             return await self.async_step_user()
         if user_input is None:
             return self.async_show_form(
@@ -112,12 +112,24 @@ class KebaP40ConfigFlow(ConfigFlow, domain=DOMAIN):
 
         await self.async_set_unique_id(old.unique_id)
         self._abort_if_unique_id_configured()
+        data = {
+            CONF_HOST: old.data[CONF_HOST],
+            CONF_PASSWORD: old.data.get(CONF_PASSWORD, ""),
+        }
+        try:
+            if (await validate_input(data))["unique_id"] != old.unique_id:
+                raise CannotConnect
+        except CannotConnect:
+            # The stored host or password no longer reach this wallbox: ask for them.
+            # Setting up the entry made from the answer takes the old one over all the same.
+            return self.async_show_form(
+                step_id="user",
+                data_schema=STEP_USER_SCHEMA,
+                errors={"base": "cannot_connect"},
+            )
         return self.async_create_entry(
             title=old.title,
-            data={
-                CONF_HOST: old.data[CONF_HOST],
-                CONF_PASSWORD: old.data.get(CONF_PASSWORD, ""),
-            },
+            data=data,
             options={k: v for k, v in old.options.items() if k == CONF_RFID},
         )
 

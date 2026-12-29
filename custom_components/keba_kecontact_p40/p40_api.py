@@ -6,6 +6,7 @@ import asyncio
 from dataclasses import dataclass
 from datetime import datetime
 import logging
+import re
 from typing import Any
 
 import aiohttp
@@ -119,13 +120,21 @@ class P40ApiClient:
             self._session = None
 
     async def is_p40(self) -> bool:
-        """Whether the host answers like a P40. Asked before any password is sent to it."""
+        """Whether the host answers like a P40. Asked before any password is sent to it.
+
+        True if it reports a serial number or a REST API version without a login, as a
+        P40 does. Firmware 2.4.0 can answer /serialnumber with HTTP 500, hence both.
+        """
         session = await self._ensure_session()
-        # Firmware 2.4.0 can answer /serialnumber with HTTP 500, hence /version as well.
-        for path in ("/serialnumber", "/version"):
+        for path, answer in (
+            ("/serialnumber", r'"?\d{6,}"?'),
+            ("/version", r'"?\d+\.\d+\.\d+[\w.+-]*"?'),
+        ):
             async with asyncio.timeout(API_TIMEOUT):
                 async with session.get(f"{self._base_url}{path}", ssl=False) as response:
-                    if response.status in (200, 401):
+                    if response.status == 200 and re.fullmatch(
+                        answer, (await response.text()).strip()
+                    ):
                         return True
         return False
 
@@ -342,8 +351,14 @@ class P40ApiClient:
             webconfigurl=f"https://{self._host}:8443",
         )
 
-    async def get_wallbox(self, serial_number: str | None = None) -> dict | None:
-        """Get wallbox information."""
+    async def get_wallbox(
+        self, serial_number: str | None = None, prefer: str | None = None
+    ) -> dict | None:
+        """Get a wallbox by serial number, or the host's own one.
+
+        A host can list several wallboxes; `prefer` names the serial number to pick from
+        that list. Without a match it is the first one.
+        """
         _LOGGER.debug("get_wallbox called with serial_number=%s", serial_number)
         if serial_number:
             _LOGGER.debug("Getting specific wallbox: %s", serial_number)
@@ -356,16 +371,12 @@ class P40ApiClient:
             response = await self._request("GET", "/v2/wallboxes")
             _LOGGER.debug("Wallboxes response: %s (type: %s)", response, type(response).__name__)
 
-            # Response is a dict with 'wallboxes' key containing the list
-            if response and isinstance(response, dict):
-                wallboxes = response.get("wallboxes", [])
-                if wallboxes and len(wallboxes) > 0:
-                    _LOGGER.debug("Returning first wallbox: %s", wallboxes[0])
-                    return wallboxes[0]
-            # Fallback: check if response is directly a list (for compatibility)
-            elif response and isinstance(response, list) and len(response) > 0:
-                _LOGGER.debug("Returning first wallbox from list: %s", response[0])
-                return response[0]
+            # A dict with the list under 'wallboxes', or the list itself
+            wallboxes = response.get("wallboxes") if isinstance(response, dict) else response
+            if wallboxes and isinstance(wallboxes, list):
+                return next(
+                    (w for w in wallboxes if w.get("serialNumber") == prefer), wallboxes[0]
+                )
 
             _LOGGER.warning("No wallboxes found in response, response=%s", response)
             return None

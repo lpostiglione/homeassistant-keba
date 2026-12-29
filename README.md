@@ -51,6 +51,8 @@ If you use it with a UDP model, switch to [dannerph/homeassistant-keba](https://
 
 ```sh
 pip install pytest-homeassistant-custom-component
+# pip takes the newest habluetooth, which the test harness of this Home Assistant cannot patch
+pip install habluetooth -c "$(python -c 'import homeassistant, pathlib; print(pathlib.Path(homeassistant.__file__).parent / "package_constraints.txt")')"
 pytest
 ```
 

@@ -337,6 +337,7 @@ class FakeApi:
         self.session_calls = 0
         self.reboot_ok = True
         self.limit = "16000"  # a string, as the wallbox sends it; None = the read fails
+        self.voltage = "230"
         self.commands_ok = True
         self.commands = []
 
@@ -346,10 +347,13 @@ class FakeApi:
             raise state
         return state
 
-    async def get_load_management_config(self, key):
+    async def get_load_management_config(self, key=None):
         if self.limit is None:
             return None
-        return {"configs": [{"key": "max_available_current", "value": self.limit}]}
+        return {"configs": [
+            {"key": "max_available_current", "value": self.limit},
+            {"key": "nominal_voltage", "value": self.voltage},
+        ]}
 
     async def get_sessions(self, serial, limit=10, **kwargs):
         self.session_calls += 1
@@ -362,6 +366,7 @@ class FakeApi:
         return self.commands_ok
 
     start_charging = stop_charging = unlock_socket = set_load_management_config = _command
+    change_availability = _command
 
     async def reboot(self):
         if isinstance(self.commands_ok, Exception):
@@ -596,7 +601,142 @@ async def test_unknown_hardware_limit_leaves_the_number_usable(hass):
     )
     await numbers[0].async_update()
     assert (numbers[0].native_max_value, numbers[0].native_value) == (32, 16.0)
+    await numbers[1].async_update()  # the same limit as a power: 3 phases of 230 V
+    assert (numbers[1].native_max_value, numbers[1].native_value) == (22.08, 11.04)
     await cs.close()
+
+
+@pytest.mark.parametrize(
+    ("phase_used", "voltage", "limit", "per_ampere", "power", "asked", "written"),
+    [
+        ("L1_L2_L3", "230", "16000", 0.69, 11.04, 11.04, 16000),
+        ("L1_L2_L3", "230", "16000", 0.69, 11.04, 4.14, 6000),  # not 5.99 A
+        ("L1_L2_L3", "230", "16000", 0.69, 11.04, 11.0, 15000),  # the amperes that stay within
+        ("L2", "230", "10000", 0.23, 2.3, 3.68, 16000),  # a car on one phase
+        ("", "230", "16000", 0.69, 11.04, 6.9, 10000),  # before a car says: all the wallbox has
+        ("L1_L2_L3", None, "16000", None, None, 11.04, None),  # no voltage: no guess
+    ],
+)
+async def test_power_limit_is_the_current_limit_reckoned_as_the_app_does(
+    hass, phase_used, voltage, limit, per_ampere, power, asked, written
+):
+    from custom_components.keba_kecontact_p40 import number as number_platform
+
+    fake = FakeApi()
+    fake.limit, fake.voltage = limit, voltage
+    fake.states = [_state(phase_used=phase_used)] * 2
+    cs = _station(hass, fake)
+    cs._device_info = api.P40DeviceInfo(device_id="1")
+    await cs.coordinator.async_refresh()
+    assert (cs.get_value("kW per A"), cs.get_value("Power limit")) == (per_ampere, power)
+    numbers = []
+    await number_platform.async_setup_entry(
+        hass, SimpleNamespace(runtime_data=cs), lambda entities, update=False: numbers.extend(entities)
+    )
+    await numbers[1].async_update()
+    if written is None:
+        assert numbers[1].native_value is None
+        with pytest.raises(HomeAssistantError):
+            await numbers[1].async_set_native_value(asked)
+        assert fake.commands == []
+    else:
+        # one step is one ampere; the range is 6 A to the wallbox's own 16 A
+        assert (numbers[1].native_step, numbers[1].native_min_value, numbers[1].native_max_value) == (
+            per_ampere, round(6 * per_ampere, 2), round(16 * per_ampere, 2)
+        )
+        await numbers[1].async_set_native_value(asked)
+        assert fake.commands == [([{"key": "max_available_current", "value": written}],)]
+    await cs.close()
+
+
+async def test_in_service_is_a_state_of_its_own_and_the_switch_sets_it(hass):
+    from custom_components.keba_kecontact_p40 import switch as switch_platform
+
+    fake = FakeApi()
+    fake.states = [_state(s) for s in ("UNAVAILABLE", "CHARGING", "UNRECOVERABLE_ERROR")] + [_state()] * 3
+    cs = _station(hass, fake)
+    cs._device_info = api.P40DeviceInfo(device_id="1")
+    switches = []
+    await switch_platform.async_setup_entry(
+        hass, SimpleNamespace(runtime_data=cs), lambda entities, update=False: switches.extend(entities)
+    )
+    seen = []
+    for _ in range(3):
+        await cs.coordinator.async_refresh()
+        await switches[0].async_update()
+        seen.append((switches[0].is_on, cs.get_value("State_details")))
+    # "unavailable" would read as "cannot be reached" in Home Assistant
+    assert seen == [(False, "out of service"), (True, "charging"), (None, "error")]
+    await switches[0].async_turn_off()
+    await switches[0].async_turn_on()
+    assert fake.commands == [("1", False), ("1", True)]
+    fake.commands_ok = False
+    with pytest.raises(HomeAssistantError):
+        await switches[0].async_turn_off()
+    await cs.close()
+
+
+async def test_change_availability_sends_the_state_and_takes_the_wallbox_as_a_yes(aioclient_mock):
+    client = _client(aioclient_mock)
+    path = "/v2/wallboxes/1/change-availability"
+    aioclient_mock.post(BASE + path, json={"serialNumber": "1", "state": "UNAVAILABLE"})
+    assert await client.change_availability("1", False) is True
+    assert _calls(aioclient_mock, "POST", path)[0][2] == {"available": False}
+    aioclient_mock.clear_requests()
+    aioclient_mock.post(BASE + path, status=400, json={"acceptStatus": "REJECTED"})
+    assert await client.change_availability("1", True) is False
+    await client._session.close()
+
+
+async def test_start_and_stop_buttons_send_what_the_lock_sent(hass):
+    from custom_components.keba_kecontact_p40 import button as button_platform
+
+    fake = FakeApi()
+    fake.states = [_state()] * 3
+    cs = _station(hass, fake)
+    cs._device_info = api.P40DeviceInfo(device_id="1")
+    buttons = []
+    await button_platform.async_setup_entry(
+        hass,
+        SimpleNamespace(runtime_data=cs, options={"rfid": "0a1b2c3d"}),
+        lambda entities, update=False: buttons.extend(entities),
+    )
+    by_key = {button.entity_description.key: button for button in buttons}
+    await by_key["start_charging"].async_press()  # with the tag the owner stored
+    await by_key["stop_charging"].async_press()
+    assert fake.commands == [("1", "0a1b2c3d"), ("1",)]
+    await cs.close()
+
+
+async def test_the_lock_stays_for_setups_that_have_it_and_is_off_in_new_ones(
+    hass, enable_custom_integrations
+):
+    had_it = MockConfigEntry(domain=DOMAIN, unique_id="1", data={"host": "wb"})
+    new = MockConfigEntry(domain=DOMAIN, unique_id="2", data={"host": "wb2"})
+    had_it.add_to_hass(hass)
+    ent_reg = er.async_get(hass)
+    ent_reg.async_get_or_create("lock", DOMAIN, f"{DOMAIN}-1-Authreq", config_entry=had_it)
+    with patch(f"{PKG}.P40ApiClient", SetupApi):
+        assert await hass.config_entries.async_setup(had_it.entry_id)
+        await hass.async_block_till_done()
+        assert await hass.config_entries.async_unload(had_it.entry_id)
+        new.add_to_hass(hass)
+        with patch.object(SetupApi, "serial", "2"):
+            assert await hass.config_entries.async_setup(new.entry_id)
+            await hass.async_block_till_done()
+            assert await hass.config_entries.async_unload(new.entry_id)
+    locks = {
+        e.unique_id: e.disabled_by for e in ent_reg.entities.values() if e.domain == "lock"
+    }
+    assert locks == {
+        f"{DOMAIN}-1-Authreq": None,
+        f"{DOMAIN}-2-Authreq": er.RegistryEntryDisabler.INTEGRATION,
+    }
+    # what replaces it is there in both
+    for serial in ("1", "2"):
+        for domain, key in (("button", "start_charging"), ("button", "stop_charging"),
+                            ("switch", "In service"), ("number", "Power limit")):
+            assert ent_reg.async_get_entity_id(domain, DOMAIN, f"{DOMAIN}-{serial}-{key}")
 
 
 def test_lmgmt_value_reads_the_answer_of_the_wallbox():
@@ -1094,8 +1234,14 @@ async def test_setup_takes_over_old_entry_and_keeps_entity_ids(
     created = {
         (e.domain, e.unique_id) for e in er.async_entries_for_config_entry(ent_reg, new.entry_id)
     }
+    added_since = {  # what version 5.4 has on top
+        ("button", "start_charging"), ("button", "stop_charging"),
+        ("switch", "In service"), ("number", "Power limit"),
+    }
     assert created == {
-        (d, f"{DOMAIN}-{serial}-{key}") for d, keys in OLD_P40_ENTITIES.items() for key in keys
+        (d, f"{DOMAIN}-{serial}-{key}")
+        for d, key in [(d, key) for d, keys in OLD_P40_ENTITIES.items() for key in keys]
+        + sorted(added_since)
     }
     assert all(e.device_id == device.id for e in ent_reg.entities.values())
     assert await hass.config_entries.async_unload(new.entry_id)

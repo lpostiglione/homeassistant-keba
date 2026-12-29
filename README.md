@@ -17,15 +17,17 @@ What this one does that the other (as of its version 0.2.8) does not:
 - It polls every 15 seconds instead of every 5.
 - It takes over P40 setups from version 4 of this repository.
 
-What the other one has and this one leaves out: a pause button, which writes a 0 A charging profile that KEBA's API description does not cover, and an availability switch. Locking the lock here stops charging.
+What the other one has and this one leaves out: a pause button. It writes a 0 A charging profile, which KEBA's API description does not cover. Here, "Stop charging" ends the session and "Start charging" opens a new one.
 
 ## What you get
 
 - Sensors for status, charging power, session and total energy, currents and voltages per phase, offered current, temperature and the current session
 - Binary sensors for plugged in, charging and session active
-- A number for the maximum charging current. It **writes** the installation's "maximum available current" to the wallbox, the same setting the KEBA app changes. The wallbox keeps it until it is changed again
-- A lock to authorize and deauthorize charging: unlocking starts a charging session, locking stops it. It reads unlocked while a session is open, also when the car has stopped drawing power. If authorization is switched off on the wallbox, it only shows whether a session is open
+- Buttons **Start charging** and **Stop charging**, like the ones in the KEBA app. Start opens a charging session, with your RFID tag if you stored one. Stop ends it. What the wallbox is doing shows on the status, charging and session sensors
+- A switch **In service**. Off takes the wallbox out of service: nobody can start a session until you switch it on again, and the status reads "out of service"
+- Two numbers for the charging limit, one in A and one in kW. Both **write** the installation's "maximum available current" to the wallbox, the same setting the KEBA app changes, so changing one moves the other. The wallbox keeps it until it is changed again. The power is the current times the nominal voltage times the phases in use, as in the KEBA app. A power you enter is rounded down to whole amperes
 - Buttons to refresh, to **restart the wallbox** and, on socket models, to unlock the socket
+- Setups from before version 5.4 keep their lock: unlocking starts a session, locking stops it, as the two buttons do. New setups have it switched off, and version 6 removes it
 - A diagnostics download on the integration's page, without the password, the RFID tags, the address, the serial number and the name you gave the wallbox
 
 Per-phase currents and voltages, session details and other diagnostic entities are disabled by default. Enable them on the device page.
@@ -38,9 +40,9 @@ The integration polls every 15 seconds, backs off when the wallbox does not answ
 
 | Wallbox | Firmware | REST API | Tried |
 | --- | --- | --- | --- |
-| KC-P40-16EU0-C6S1AM00 (P40, 16 A, fixed cable) | 5.0.3 | 2.5.1 | All sensors, the lock without an RFID tag, writing the current limit, and the certificate check |
+| KC-P40-16EU0-C6S1AM00 (P40, 16 A, fixed cable) | 5.0.3 | 2.5.1 | All sensors, the lock without an RFID tag, writing the current limit, and the certificate check. The power limit was compared with the wallbox's own values (16 A on three phases of 230 V: 11.04 kW) |
 
-Not tried on a wallbox yet: the restart button, the socket unlock button (needs a socket model), starting with an RFID tag, network discovery, a P40 Pro, and an installation with several wallboxes. They follow KEBA's API description. Please [open an issue](https://github.com/lpostiglione/homeassistant-keba/issues) with your model and firmware if one of them does or does not work for you.
+Not tried on a wallbox yet: the "In service" switch, the start and stop buttons (they send what the lock sends), the restart button, the socket unlock button (needs a socket model), starting with an RFID tag, network discovery, a P40 Pro, and an installation with several wallboxes. They follow KEBA's API description. Please [open an issue](https://github.com/lpostiglione/homeassistant-keba/issues) with your model and firmware if one of them does or does not work for you.
 
 ## Install
 
@@ -62,7 +64,7 @@ To install by hand, copy `custom_components/keba_kecontact_p40` into your `confi
 - **Password:** it belongs to the wallbox's own `admin` account, not to your KEBA online account.
 - **New address or password:** add the wallbox again with the new values. The existing setup is updated and keeps its entities. If the wallbox rejects the stored password, Home Assistant asks for the new one.
 - **Certificate:** the wallbox signs its own certificate, so nobody vouches for it. The integration remembers the one the wallbox shows at setup (for a setup made before version 5.3: at the first start after the update) and sends the stored password only to that one. If the wallbox shows another one later, for example after a factory reset, or when you add it again, Home Assistant shows both fingerprints and asks before it trusts the new one. If you did not reset or update the wallbox, check its address first.
-- **RFID tag (optional):** open **Configure** on the integration and enter a tag ID. Unlocking the lock then starts charging with that tag. The wallbox must know the tag, otherwise unlocking fails. Empty the field to start without a tag.
+- **RFID tag (optional):** open **Configure** on the integration and enter a tag ID. "Start charging" then starts with that tag. The wallbox must know the tag, otherwise starting fails. Empty the field to start without a tag.
 
 ## Coming from version 4 of this repository
 
@@ -79,12 +81,12 @@ The move keeps your device and your entities with their IDs, names, areas and hi
 
 What changes for a P40:
 
-- The `keba.*` services are gone. They never reached a P40. Use the charging current number and the lock instead.
+- The `keba.*` services are gone. They never reached a P40. Use the charging limit numbers and the start and stop buttons instead.
 - A command the wallbox refuses now raises an error, which stops an automation at that step. Before, it was ignored.
-- The charging current number shows the limit that is set, not the current offered at the moment.
+- The charging current limit shows the limit that is set, not the current offered at the moment.
 - Session energy keeps the last session's value until the next session starts.
 - Session start and end are timestamps.
-- A stored RFID tag is now really sent when unlocking, so a tag the wallbox does not know makes unlocking fail.
+- A stored RFID tag is now really sent when starting, so a tag the wallbox does not know makes starting fail.
 - The sensors "RFID class" and "Cable plugged on charging station" are gone: a P40 has no value for them. "Output" and "Input" are now called "Input X1.1" and "Input X1.2", "X2 Phase Switch" is "Output X2" and "Cable locked" is "Permanent cable lock", which is what the wallbox reports there. Their entity IDs stay.
 - Values the wallbox does not report read unknown instead of 0 or off.
 

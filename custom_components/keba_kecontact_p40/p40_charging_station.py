@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import logging
 import time
 from datetime import datetime, timedelta, timezone
@@ -94,6 +95,7 @@ class P40ChargingStation:
         self._current_session: P40SessionInfo | None = None
         self._last_completed_session: P40SessionInfo | None = None
         self._max_available_current: int | None = None  # in mA, from load management config
+        self._nominal_voltage: int | None = None  # in V, from load management config
         self._last_state_key: tuple | None = None  # state when sessions were last fetched
         self._session_lookups = 0  # polls in a row that found no session for an active wallbox
         self._next_slow_refresh = 0.0  # monotonic time of the next sessions + lmgmt refresh
@@ -150,10 +152,9 @@ class P40ChargingStation:
         if slow_due:
             # mA. Unknown when the read fails (a limit set just before must not show the old
             # value), and then read again soon.
-            self._max_available_current = lmgmt_value(
-                await self._api.get_load_management_config("max_available_current"),
-                "max_available_current",
-            )
+            config = await self._api.get_load_management_config()  # one request for both
+            self._max_available_current = lmgmt_value(config, "max_available_current")
+            self._nominal_voltage = lmgmt_value(config, "nominal_voltage")
             self._next_slow_refresh = now + (
                 SLOW_RETRY if self._max_available_current is None else SLOW_REFRESH
             )
@@ -197,6 +198,26 @@ class P40ChargingStation:
         # The limit the number entity sets: the installation's maximum available current (load
         # management). Unknown until read; the current offered right now is "Curr offered".
         self._state_cache["Curr user"] = _scaled(self._max_available_current, 1000)
+        # The same limit as a power, reckoned as the KEBA app does: per ampere, the nominal
+        # voltage on each phase in use (before a car says so: on each the wallbox has).
+        used = state.phase_used.split("_") if state.phase_used else []
+        phases = len(used) if used and set(used) <= {"L1", "L2", "L3"} else state.max_phases
+        per_ampere = self._state_cache["kW per A"] = (
+            phases * self._nominal_voltage / 1000 if phases and self._nominal_voltage else None
+        )
+        self._state_cache["Power limit"] = (
+            round(self._max_available_current / 1000 * per_ampere, 2)
+            if per_ampere and self._max_available_current is not None
+            else None
+        )
+        # Out of service is a state of its own; in an error or offline state it is not known
+        self._state_cache["In service"] = (
+            False
+            if state.state == "UNAVAILABLE"
+            else True
+            if state.state in ("IDLE", "READY_FOR_CHARGING", "CHARGING", "SUSPENDED")
+            else None
+        )
 
         # Meter values. No meter in the answer reads like a meter of nulls: unknown, not stale.
         meter = state.meter or P40MeterInfo(None, None, None, None, None, None, [])
@@ -351,7 +372,8 @@ class P40ChargingStation:
             "CHARGING": "charging",
             "SUSPENDED": "suspended",
             "RECOVER_FROM_ERROR": "error",
-            "UNAVAILABLE": "unavailable",
+            # not "unavailable": in Home Assistant that means the wallbox cannot be reached
+            "UNAVAILABLE": "out of service",
             "OFFLINE": "offline",
             "INSTALLER_MODE": "installer mode",
             "TOKEN_PROGRAMMING_MODE": "token programming",
@@ -422,6 +444,22 @@ class P40ChargingStation:
         configs = [{"key": "max_available_current", "value": current_ma}]
         await self._command(
             self._api.set_load_management_config(configs), f"set the current to {current:g} A"
+        )
+
+    async def set_power_max_permanent(self, power: float) -> None:
+        """Set the same limit from a power in kW: the whole amperes that stay within it."""
+        per_ampere = self._state_cache.get("kW per A")
+        if not per_ampere:
+            raise HomeAssistantError("The wallbox has not reported its voltage and phases yet")
+        # shortcut: whole amperes, like the current number; a fraction was never tried on a
+        # wallbox. 1e-6: 4.14 kW / 0.69 must not come out as 5.99 A.
+        await self.set_current_max_permanent(math.floor(power / per_ampere + 1e-6))
+
+    async def set_in_service(self, available: bool) -> None:
+        """Put the wallbox in service, or out of it until it is put back."""
+        await self._command(
+            self._api.change_availability(self._serial_number, available),
+            "put the wallbox in service" if available else "take the wallbox out of service",
         )
 
     async def close(self) -> None:

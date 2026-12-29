@@ -4,10 +4,12 @@ Needs: pytest-homeassistant-custom-component.
 """
 
 import asyncio
+from datetime import datetime, timezone
 from unittest.mock import AsyncMock, patch
 
 import pytest
 from homeassistant.config_entries import ConfigEntryDisabler, ConfigEntryState, ConfigFlow
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr, entity_registry as er
 from pytest_homeassistant_custom_component.common import (
     MockConfigEntry,
@@ -29,10 +31,10 @@ PKG = "custom_components.keba_kecontact_p40"
 BASE = "https://wb:8443"
 
 
-def _session(status, end_date=None, sid=1):
+def _session(status, end_date=None, sid=1, energy=0):
     return api.P40SessionInfo(
         id=sid, wallbox_number=1, wallbox_serial_number="1", wallbox_alias=None, status=status,
-        starting_meter_value=0, start_date=0, energy_consumed=0, energy_consumed_in_kwh=None,
+        starting_meter_value=0, start_date=0, energy_consumed=energy, energy_consumed_in_kwh=None,
         duration=None, token_id=None, ending_meter_value=None, end_date=end_date,
         termination_reason=None, transaction_token=None,
     )
@@ -138,6 +140,43 @@ async def test_get_wallbox_prefers_the_serial_it_is_given(aioclient_mock):
     await client._session.close()
 
 
+async def test_start_charging_sends_the_token_as_query_parameter(aioclient_mock):
+    client = _client(aioclient_mock)
+    aioclient_mock.post(BASE + "/v2/wallboxes/1/start-charging", json={"serialNumber": "1"})
+    assert await client.start_charging("1", "A2D80F8E") is True
+    method, url, body, _ = aioclient_mock.mock_calls[-1]
+    assert (dict(url.query), body) == ({"id": "A2D80F8E"}, None)
+    assert await client.start_charging("1") is True
+    assert not aioclient_mock.mock_calls[-1][1].query
+    await client._session.close()
+
+
+@pytest.mark.parametrize(
+    ("status", "answer", "accepted"),
+    [
+        (200, {"acceptStatus": "ACCEPTED", "status": 200}, True),
+        (200, {"acceptStatus": "REJECTED", "status": 200}, False),
+        (400, {"acceptStatus": "FAILED", "status": 400}, False),
+        (501, {"msg": "not implemented"}, False),
+    ],
+)
+async def test_a_command_counts_only_when_the_wallbox_accepts_it(
+    aioclient_mock, status, answer, accepted
+):
+    client = _client(aioclient_mock)
+    aioclient_mock.put(BASE + "/v2/configs/lmgmt/", status=status, json=answer)
+    aioclient_mock.post(BASE + "/v2/wallboxes/1/unlock", status=status, json=answer)
+    aioclient_mock.post(BASE + "/v2/wallboxes/1/stop-charging", status=status, json=answer)
+    aioclient_mock.post(BASE + "/v2/systems/reboot", status=status, json=answer)
+    configs = [{"key": "max_available_current", "value": 10000}]
+    assert await client.set_load_management_config(configs) is accepted
+    assert aioclient_mock.mock_calls[-1][2] == {"configs": configs}
+    assert await client.unlock_socket("1") is accepted
+    assert await client.stop_charging("1") is accepted
+    assert await client.reboot() is accepted
+    await client._session.close()
+
+
 async def test_close_logs_out_with_refresh_token(aioclient_mock):
     client = _client(aioclient_mock)
     aioclient_mock.post(BASE + "/v2/jwt/logout", json={"acceptStatus": "ACCEPTED"})
@@ -156,28 +195,45 @@ class FakeApi:
 
     def __init__(self):
         self.states = []  # popped per poll; None = wallbox failed
+        self.sessions = []
         self.session_calls = 0
         self.reboot_ok = True
+        self.commands_ok = True
+        self.commands = []
 
     async def get_wallbox_state(self, serial):
         return self.states.pop(0)
 
     async def get_load_management_config(self, key):
-        return {"data": 16000}
+        return {"configs": [{"key": "max_available_current", "value": "16000"}]}  # as the wallbox
 
     async def get_sessions(self, serial, limit=10, **kwargs):
         self.session_calls += 1
-        return []
+        return self.sessions
+
+    async def _command(self, *args):
+        self.commands.append(args)
+        return self.commands_ok
+
+    start_charging = stop_charging = unlock_socket = set_load_management_config = _command
 
     async def reboot(self):
         return self.reboot_ok
 
 
-def _state(state="IDLE"):
-    return api.P40WallboxState(
+def _state(state="IDLE", **kwargs):
+    values = dict(
         number=1, serial_number="1", state=state, vehicle_plugged=False, authorization_enabled=False,
         session_active=False, meter=None, max_phases=3, max_current=16000, phase_used="",
         ip_address="", model="", firmware_version=None, error_code=None, alias=None,
+    )
+    return api.P40WallboxState(**values | kwargs)
+
+
+def _meter(lines, value=None, offered=None):
+    return api.P40MeterInfo(
+        meter_value=value, total_active_power=None, total_power_factor=None, phases_supported=None,
+        current_offered=offered, temperature=None, lines=lines,
     )
 
 
@@ -212,9 +268,96 @@ async def test_sessions_only_fetched_when_state_changes(hass):
     await cs.close()
 
 
-async def test_restart_refused_raises(hass):
-    from homeassistant.exceptions import HomeAssistantError
+async def test_sessions_are_not_looked_up_forever_for_a_session_that_is_not_listed(hass):
+    fake = FakeApi()
+    fake.states = [_state(session_active=True) for _ in range(8)]
+    cs = _station(hass, fake)
+    for _ in range(8):
+        await cs.coordinator.async_refresh()
+    assert fake.session_calls == station.SESSION_LOOKUPS
+    await cs.close()
 
+
+def test_lmgmt_value_reads_the_answer_of_the_wallbox():
+    answer = {"configs": [{"key": "min_default_current", "value": "8000"},
+                          {"key": "max_available_current", "value": "16000"}]}
+    assert station.lmgmt_value(answer, "max_available_current") == 16000
+    assert station.lmgmt_value({"configs": [{"key": "max_available_current", "value": 10000}]},
+                               "max_available_current") == 10000
+    for odd in (None, [], {}, {"configs": None}, {"data": 16000},
+                {"configs": [{"key": "max_available_current", "value": "n/a"}]}):
+        assert station.lmgmt_value(odd, "max_available_current") is None
+
+
+async def test_number_shows_the_limit_and_null_readings_do_not_fail_the_poll(hass):
+    fake = FakeApi()
+    lines = [{"socketPhase": "L2", "current": 5000, "voltage": 230},
+             {"socketPhase": "L3", "current": None, "voltage": None}]
+    fake.states = [_state(meter=_meter(lines, offered=8000))]
+    cs = _station(hass, fake)
+    await cs.coordinator.async_refresh()
+    assert cs.coordinator.last_update_success
+    assert (cs.get_value("Curr user"), cs.get_value("Curr offered")) == (16.0, 8.0)
+    assert cs.get_value("Max curr %") == 100
+    assert (cs.get_value("I1"), cs.get_value("I2"), cs.get_value("U2")) == (None, 5.0, 230)
+    assert (cs.get_value("I3"), cs.get_value("E total")) == (None, None)
+    await cs.close()
+
+
+async def test_lock_and_session_energy_follow_the_session(hass):
+    from custom_components.keba_kecontact_p40.sensor import SENSOR_TYPES, KebaSensor
+
+    fake = FakeApi()
+    fake.states = [_state(session_active=True, meter=_meter([], value=2_500_000)), _state()]
+    fake.sessions = [_session("BLOCKED")]  # open, the car draws no power: still authorized
+    cs = _station(hass, fake)
+    cs._device_info = api.P40DeviceInfo(device_id="1")
+    await cs.coordinator.async_refresh()
+    assert (cs.get_value("Authreq"), cs.get_value("E pres")) == (0, 2.5)
+
+    fake.sessions = [_session("CLOSED", end_date=1_798_000_000_000, energy=13_527_600)]
+    await cs.coordinator.async_refresh()
+    assert (cs.get_value("Authreq"), cs.get_value("E pres")) == (1, 13.5276)  # not back to 0
+    ended = KebaSensor(cs, next(d for d in SENSOR_TYPES if d.key == "ended"))
+    await ended.async_update()
+    assert ended.native_value == datetime.fromtimestamp(1_798_000_000, tz=timezone.utc)
+    assert ended.state == ended.native_value.isoformat()  # the timestamp class takes the value
+    await cs.close()
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        lambda cs: cs.start("A2D80F8E"),
+        lambda cs: cs.stop(),
+        lambda cs: cs.unlock_socket(),
+        lambda cs: cs.set_current_max_permanent(10),
+    ],
+)
+async def test_refused_command_raises_after_reading_the_wallbox_again(hass, command):
+    fake = FakeApi()
+    fake.states = [_state(), _state()]
+    cs = _station(hass, fake)
+    await command(cs)
+    assert len(fake.commands) == 1 and len(fake.states) == 1  # sent once, then re-read
+
+    fake.commands_ok = False
+    with pytest.raises(HomeAssistantError):
+        await command(cs)
+    assert len(fake.commands) == 2 and not fake.states
+    await cs.close()
+
+
+async def test_set_current_writes_milliamps_to_load_management(hass):
+    fake = FakeApi()
+    fake.states = [_state()]
+    cs = _station(hass, fake)
+    await cs.set_current_max_permanent(10)
+    assert fake.commands == [([{"key": "max_available_current", "value": 10000}],)]
+    await cs.close()
+
+
+async def test_restart_refused_raises(hass):
     fake = FakeApi()
     fake.reboot_ok = False
     cs = _station(hass, fake)

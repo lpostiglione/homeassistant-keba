@@ -10,8 +10,8 @@ This is a community project and is not affiliated with KEBA.
 
 - Sensors for status, charging power, session and total energy, currents and voltages per phase, offered current, temperature and the current session
 - Binary sensors for plugged in, charging and session active
-- A number to set the charging current
-- A lock to authorize and deauthorize charging
+- A number for the maximum charging current. It sets the installation's "maximum available current", the same setting the KEBA app changes
+- A lock to authorize and deauthorize charging. It reads unlocked while a charging session is open, also when the car has stopped drawing power
 - Buttons to refresh, to restart the wallbox and, on socket models, to unlock the socket
 
 The integration polls every 15 seconds, backs off when the wallbox does not answer, and reuses its login. Polling a P40 harder than that is what makes its REST API answer HTTP 500 after a few days.

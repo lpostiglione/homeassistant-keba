@@ -255,7 +255,8 @@ class P40ApiClient:
                     method, url, json=json_data, headers=headers, ssl=False, params=params
                 ) as response:
                     _LOGGER.debug("Response from %s: status=%s", path, response.status)
-                    if response.status in (200, 201):
+                    # 202: the vendor's API description lists it next to 200 for a wallbox read
+                    if response.status in (200, 201, 202):
                         response_data = await response.json()
                         _LOGGER.debug("Response data from %s: %s", path, response_data)
                         return response_data
@@ -398,7 +399,7 @@ class P40ApiClient:
                 phases_supported=meter_data.get("phasesSupported", 0),
                 current_offered=meter_data.get("currentOffered", 0),
                 temperature=meter_data.get("temperature", 0),
-                lines=meter_data.get("lines", []),
+                lines=meter_data.get("lines") or [],
             )
 
         return P40WallboxState(
@@ -410,7 +411,7 @@ class P40ApiClient:
             session_active=data.get("sessionActive", False),
             meter=meter,
             max_phases=data.get("maxPhases", 3),
-            max_current=data.get("maxCurrent", 0),
+            max_current=data.get("maxCurrent") or 0,
             phase_used=data.get("phaseUsed", ""),
             ip_address=data.get("ipAddress", ""),
             model=data.get("model", ""),
@@ -424,21 +425,29 @@ class P40ApiClient:
             permanently_locked=data.get("permanentlyLocked", False),
         )
 
-    async def start_charging(self, serial_number: str, token_id: str | None = None) -> bool:
-        """Start charging."""
-        json_data = {}
-        if token_id:
-            json_data["tokenId"] = token_id
+    @staticmethod
+    def _accepted(result: Any) -> bool:
+        """Whether the wallbox took a command: a success status and no refusal in the answer.
 
+        Some commands answer with the wallbox, others with {"acceptStatus": "ACCEPTED" | "REJECTED" | ...}.
+        """
+        if result is None:
+            return False
+        return not isinstance(result, dict) or result.get("acceptStatus", "ACCEPTED") == "ACCEPTED"
+
+    async def start_charging(self, serial_number: str, token_id: str | None = None) -> bool:
+        """Start charging, with the given token (the `id` query parameter) or the wallbox's default."""
         result = await self._request(
-            "POST", f"/v2/wallboxes/{serial_number}/start-charging", json_data
+            "POST",
+            f"/v2/wallboxes/{serial_number}/start-charging",
+            params={"id": token_id} if token_id else None,
         )
-        return result is not None
+        return self._accepted(result)
 
     async def stop_charging(self, serial_number: str) -> bool:
         """Stop charging."""
         result = await self._request("POST", f"/v2/wallboxes/{serial_number}/stop-charging")
-        return result is not None
+        return self._accepted(result)
 
     async def get_load_management_config(self, key: str | None = None) -> dict | None:
         """Get load management configuration.
@@ -469,7 +478,7 @@ class P40ApiClient:
         """
         json_data = {"configs": configs}
         result = await self._request("PUT", "/v2/configs/lmgmt/", json_data)
-        return result is not None
+        return self._accepted(result)
 
     def _parse_session(self, data: dict) -> P40SessionInfo:
         """Parse session data from API response."""
@@ -539,7 +548,7 @@ class P40ApiClient:
 
     async def reboot(self) -> bool:
         """Reboot the whole wallbox system (POST /v2/systems/reboot)."""
-        return await self._request("POST", "/v2/systems/reboot") is not None
+        return self._accepted(await self._request("POST", "/v2/systems/reboot"))
 
     async def unlock_socket(self, serial_number: str) -> bool:
         """Unlock the charging socket (only for socket/plug versions, not cable versions).
@@ -551,4 +560,4 @@ class P40ApiClient:
             True if successful, False otherwise
         """
         result = await self._request("POST", f"/v2/wallboxes/{serial_number}/unlock")
-        return result is not None
+        return self._accepted(result)

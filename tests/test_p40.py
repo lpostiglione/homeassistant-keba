@@ -810,7 +810,8 @@ async def test_the_lock_and_the_current_limit_stay_for_setups_that_have_them_and
     for serial in ("1", "2"):
         for domain, key in (("button", "start_charging"), ("button", "stop_charging"),
                             ("switch", "In service"), ("number", "Power limit")):
-            assert ent_reg.async_get_entity_id(domain, DOMAIN, f"{DOMAIN}-{serial}-{key}")
+            entity_id = ent_reg.async_get_entity_id(domain, DOMAIN, f"{DOMAIN}-{serial}-{key}")
+            assert ent_reg.async_get(entity_id).disabled_by is None  # and switched on
 
 
 def test_lmgmt_value_reads_the_answer_of_the_wallbox():

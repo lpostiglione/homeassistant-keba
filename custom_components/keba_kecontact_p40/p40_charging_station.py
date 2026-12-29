@@ -41,7 +41,7 @@ def split_sessions(
 
 
 class P40ChargingStation:
-    """Wrapper for P40/P40 Pro charging station to match the interface of UDP-based stations."""
+    """A P40/P40 Pro charging station: polls it and exposes its state under the entity keys."""
 
     def __init__(
         self,
@@ -312,7 +312,7 @@ class P40ChargingStation:
         if not await self._api.reboot():
             raise HomeAssistantError("The wallbox did not accept the restart request")
 
-    async def start(self, rfid: str | None = None, rfid_class: str | None = None) -> None:
+    async def start(self, rfid: str | None = None) -> None:
         """Start charging."""
         # P40 uses token_id instead of RFID
         token_id = rfid if rfid else None
@@ -320,20 +320,8 @@ class P40ChargingStation:
         # Update state immediately
         await self._refresh(force=True)
 
-    async def stop(self, rfid: str | None = None, rfid_class: str | None = None) -> None:
+    async def stop(self, rfid: str | None = None) -> None:
         """Stop charging."""
-        await self._api.stop_charging(self._serial_number)
-        # Update state immediately
-        await self._refresh(force=True)
-
-    async def enable(self) -> None:
-        """Enable charging (same as start without RFID)."""
-        await self._api.start_charging(self._serial_number)
-        # Update state immediately
-        await self._refresh(force=True)
-
-    async def disable(self) -> None:
-        """Disable charging (same as stop)."""
         await self._api.stop_charging(self._serial_number)
         # Update state immediately
         await self._refresh(force=True)
@@ -348,59 +336,11 @@ class P40ChargingStation:
         """Request updated data from the charging station."""
         await self._refresh(force=True)
 
-    async def display(self, message: str) -> None:
-        """Display a message on the charging station (not supported on P40)."""
-        raise NotImplementedError("P40/P40 Pro does not support display text functionality via API")
-
     async def set_current_max_permanent(self, current: float) -> None:
         """Set maximum available current permanently."""
         # Convert A to mA
         current_ma = int(current * 1000)
         configs = [{"key": "max_available_current", "value": current_ma}]
-        await self._api.set_load_management_config(configs)
-        await self._refresh(force=True)
-
-    async def set_current(self, current: float, delay: int | None = None) -> None:
-        """Set charging current limit."""
-        # Convert A to mA
-        current_ma = int(current * 1000)
-        configs = [{"key": "max_available_current", "value": current_ma}]
-        await self._api.set_load_management_config(configs)
-        await self._refresh(force=True)
-
-    async def set_failsafe(self, timeout: int, fallback_value: float) -> None:
-        """Configure failsafe mode."""
-        # Convert A to mA
-        fallback_ma = int(fallback_value * 1000)
-        configs = [{"key": "failsafe_current_serial_1", "value": fallback_ma}]
-        await self._api.set_load_management_config(configs)
-        await self._refresh(force=True)
-
-    async def set_energy(self, energy: float) -> None:
-        """Set energy limit - NOT SUPPORTED on P40."""
-        raise NotImplementedError("P40/P40 Pro does not support setting energy limits via API")
-
-    async def set_charging_power(self, power: float) -> None:
-        """Set charging power - NOT SUPPORTED on P40."""
-        raise NotImplementedError("P40/P40 Pro does not support setting power limits via API (only current limits)")
-
-    async def set_output(self, out: int) -> None:
-        """Set output - NOT SUPPORTED on P40.
-
-        The P40's X2 output can't be switched; it is only configured with a trigger mode
-        (NONE, PLUGGED_EV, CHARGING_EV, WELDED_CONTACTOR) via PUT /v2/configs/io.
-        """
-        raise NotImplementedError("P40/P40 Pro X2 output can only be configured, not switched")
-
-    async def x2src(self, source: int) -> None:
-        """Set X2 source."""
-        configs = [{"key": "connector_phase_source", "value": source}]
-        await self._api.set_load_management_config(configs)
-        await self._refresh(force=True)
-
-    async def x2(self, three_phases: bool) -> None:
-        """X2 Phase switch."""
-        configs = [{"key": "connector_phase_enable", "value": three_phases}]
         await self._api.set_load_management_config(configs)
         await self._refresh(force=True)
 

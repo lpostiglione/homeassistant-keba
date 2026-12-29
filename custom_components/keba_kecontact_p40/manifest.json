@@ -1,0 +1,13 @@
+{
+  "domain": "keba_kecontact_p40",
+  "name": "KEBA KeContact P40",
+  "categories": ["energy.ev_charging"],
+  "codeowners": ["@lpostiglione"],
+  "config_flow": true,
+  "documentation": "https://github.com/lpostiglione/homeassistant-keba",
+  "integration_type": "device",
+  "iot_class": "local_polling",
+  "issue_tracker": "https://github.com/lpostiglione/homeassistant-keba/issues",
+  "requirements": [],
+  "version": "5.0.0"
+}

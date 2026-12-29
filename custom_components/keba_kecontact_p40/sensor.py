@@ -3,9 +3,6 @@
 from collections.abc import Mapping
 from typing import Any
 
-from keba_kecontact.charging_station import ChargingStation
-from keba_kecontact.connection import KebaKeContact
-
 from homeassistant.components.sensor import (
     SensorDeviceClass,
     SensorEntity,
@@ -14,7 +11,6 @@ from homeassistant.components.sensor import (
 )
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import (
-    CONF_HOST,
     PERCENTAGE,
     EntityCategory,
     UnitOfElectricCurrent,
@@ -27,28 +23,8 @@ from homeassistant.const import (
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from .const import (
-    CHARGING_STATIONS,
-    CONF_DEVICE_TYPE,
-    DEVICE_TYPE_P40,
-    DEVICE_TYPE_UDP,
-    DOMAIN,
-    KEBA_CONNECTION,
-)
 from .entity import KebaBaseEntity
-
-# Sensors that are only applicable to UDP-based devices (not P40)
-UDP_ONLY_SENSORS = {
-    "Setenergy",  # Energy target - P40 doesn't support setting energy limits
-    "Curr timer",  # Planned current - works differently in P40
-    "Tmo CT",  # Time until planned current - not applicable to P40
-    "Error1",  # UDP-specific error format
-    "Error2",  # UDP-specific error format
-    "Enable sys",  # UDP-specific
-    "Enable user",  # UDP-specific
-    "Sec",  # Uptime - not available in P40 API
-    "X2 phaseSwitch source",  # UDP-specific
-}
+from .p40_charging_station import P40ChargingStation
 
 SENSOR_TYPES = [
     # default
@@ -65,12 +41,6 @@ SENSOR_TYPES = [
         name="Set current",
         native_unit_of_measurement=UnitOfElectricCurrent.AMPERE,
         device_class=SensorDeviceClass.CURRENT,
-    ),
-    SensorEntityDescription(
-        key="Setenergy",
-        name="Energy target",
-        native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
-        device_class=SensorDeviceClass.ENERGY,
     ),
     SensorEntityDescription(
         key="E pres",  # codespell:ignore pres
@@ -167,19 +137,6 @@ SENSOR_TYPES = [
         entity_registry_enabled_default=False,
     ),
     SensorEntityDescription(
-        key="Curr timer",
-        name="Planned current",
-        native_unit_of_measurement=UnitOfElectricCurrent.AMPERE,
-        device_class=SensorDeviceClass.CURRENT,
-        entity_registry_enabled_default=False,
-    ),
-    SensorEntityDescription(
-        key="Tmo CT",
-        name="Time until planned current is set",
-        native_unit_of_measurement=UnitOfTime.SECONDS,
-        entity_registry_enabled_default=False,
-    ),
-    SensorEntityDescription(
         key="Output",
         name="Output",
         entity_registry_enabled_default=False,
@@ -190,18 +147,6 @@ SENSOR_TYPES = [
         entity_registry_enabled_default=False,
     ),
     SensorEntityDescription(
-        key="Error1",
-        name="Error1",
-        entity_registry_enabled_default=False,
-        entity_category=EntityCategory.DIAGNOSTIC,
-    ),
-    SensorEntityDescription(
-        key="Error2",
-        name="Error2",
-        entity_registry_enabled_default=False,
-        entity_category=EntityCategory.DIAGNOSTIC,
-    ),
-    SensorEntityDescription(
         key="State",
         name="State",
         entity_registry_enabled_default=False,
@@ -210,18 +155,6 @@ SENSOR_TYPES = [
     SensorEntityDescription(
         key="Plug",
         name="Plug",
-        entity_registry_enabled_default=False,
-        entity_category=EntityCategory.DIAGNOSTIC,
-    ),
-    SensorEntityDescription(
-        key="Enable sys",
-        name="Enable sys",
-        entity_registry_enabled_default=False,
-        entity_category=EntityCategory.DIAGNOSTIC,
-    ),
-    SensorEntityDescription(
-        key="Enable user",
-        name="Enable user",
         entity_registry_enabled_default=False,
         entity_category=EntityCategory.DIAGNOSTIC,
     ),
@@ -254,19 +187,6 @@ SENSOR_TYPES = [
     SensorEntityDescription(
         key="reason",
         name="Session end reason",
-        entity_registry_enabled_default=False,
-        entity_category=EntityCategory.DIAGNOSTIC,
-    ),
-    SensorEntityDescription(
-        key="Sec",
-        name="Uptime",
-        entity_registry_enabled_default=False,
-        native_unit_of_measurement=UnitOfTime.SECONDS,
-        entity_category=EntityCategory.DIAGNOSTIC,
-    ),
-    SensorEntityDescription(
-        key="X2 phaseSwitch source",
-        name="X2 phaseSwitch source",
         entity_registry_enabled_default=False,
         entity_category=EntityCategory.DIAGNOSTIC,
     ),
@@ -336,20 +256,9 @@ async def async_setup_entry(
     config_entry: ConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
-    """Set up the Keba charging station sensors from config entry."""
-    device_type = config_entry.data.get(CONF_DEVICE_TYPE, DEVICE_TYPE_UDP)
-
-    if device_type == DEVICE_TYPE_P40:
-        charging_station = hass.data[DOMAIN][CHARGING_STATIONS][config_entry.entry_id]
-        # For P40: use common sensors (excluding UDP-only) plus P40-specific sensors
-        sensor_types = [
-            desc for desc in SENSOR_TYPES if desc.key not in UDP_ONLY_SENSORS
-        ] + P40_SENSOR_TYPES
-    else:
-        keba: KebaKeContact = hass.data[DOMAIN][KEBA_CONNECTION]
-        charging_station = keba.get_charging_station(config_entry.data[CONF_HOST])
-        # For UDP: use all common sensors
-        sensor_types = SENSOR_TYPES
+    """Set up the KEBA P40 sensors from config entry."""
+    charging_station = config_entry.runtime_data
+    sensor_types = SENSOR_TYPES + P40_SENSOR_TYPES
 
     entities: list[KebaSensor] = []
     entities.extend(
@@ -363,7 +272,7 @@ class KebaSensor(KebaBaseEntity, SensorEntity):
 
     def __init__(
         self,
-        charging_station: ChargingStation,
+        charging_station: P40ChargingStation,
         description: SensorEntityDescription,
     ) -> None:
         """Initialize the KEBA Sensor."""

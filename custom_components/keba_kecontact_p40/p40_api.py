@@ -6,10 +6,10 @@ import asyncio
 from dataclasses import dataclass
 from datetime import datetime
 import logging
+import re
 from typing import Any
 
 import aiohttp
-import async_timeout
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -27,11 +27,6 @@ class P40DeviceInfo:
     model: str = ""
     sw_version: str = ""
     webconfigurl: str = ""
-
-    def available_services(self) -> list:
-        """Return available services (for compatibility with UDP-based devices)."""
-        # P40 devices support basic start/stop services
-        return []  # Services are registered differently for P40
 
 
 @dataclass
@@ -124,6 +119,25 @@ class P40ApiClient:
             await self._session.close()
             self._session = None
 
+    async def is_p40(self) -> bool:
+        """Whether the host answers like a P40. Asked before any password is sent to it.
+
+        True if it reports a serial number or a REST API version without a login, as a
+        P40 does. Firmware 2.4.0 can answer /serialnumber with HTTP 500, hence both.
+        """
+        session = await self._ensure_session()
+        for path, answer in (
+            ("/serialnumber", r'"?\d{6,}"?'),
+            ("/version", r'"?\d+\.\d+\.\d+[\w.+-]*"?'),
+        ):
+            async with asyncio.timeout(API_TIMEOUT):
+                async with session.get(f"{self._base_url}{path}", ssl=False) as response:
+                    if response.status == 200 and re.fullmatch(
+                        answer, (await response.text()).strip()
+                    ):
+                        return True
+        return False
+
     async def login(self, username: str = "admin", password: str = "") -> bool:
         """Login to the P40 charging station."""
         _LOGGER.info("Attempting login to P40 at %s with username=%s", self._base_url, username)
@@ -135,7 +149,7 @@ class P40ApiClient:
         url = f"{self._base_url}/v2/jwt/login"
 
         try:
-            async with async_timeout.timeout(API_TIMEOUT):
+            async with asyncio.timeout(API_TIMEOUT):
                 _LOGGER.info("Sending login request to %s", url)
                 async with session.post(
                     url,
@@ -162,7 +176,7 @@ class P40ApiClient:
         if not self._refresh_token:
             return
         try:
-            async with async_timeout.timeout(10):
+            async with asyncio.timeout(10):
                 await self._request("POST", "/v2/jwt/logout", {"refreshToken": self._refresh_token})
         except asyncio.TimeoutError:
             _LOGGER.debug("Logout from P40 at %s timed out", self._host)
@@ -188,7 +202,7 @@ class P40ApiClient:
                 return await self._relogin()
             session = await self._ensure_session()
             try:
-                async with async_timeout.timeout(API_TIMEOUT):
+                async with asyncio.timeout(API_TIMEOUT):
                     async with session.post(
                         f"{self._base_url}/v2/jwt/refresh",
                         headers={"Authorization": f"Bearer {self._refresh_token}"},
@@ -235,7 +249,7 @@ class P40ApiClient:
         headers = {"Authorization": f"Bearer {token}"}
 
         try:
-            async with async_timeout.timeout(API_TIMEOUT):
+            async with asyncio.timeout(API_TIMEOUT):
                 _LOGGER.debug("Sending %s request to %s with params=%s", method, url, params)
                 async with session.request(
                     method, url, json=json_data, headers=headers, ssl=False, params=params
@@ -279,7 +293,7 @@ class P40ApiClient:
 
         serial_number: str | None = None
         try:
-            async with async_timeout.timeout(API_TIMEOUT):
+            async with asyncio.timeout(API_TIMEOUT):
                 async with session.get(url, ssl=False) as response:
                     if response.status == 200:
                         serial_number = (await response.text()).strip()
@@ -299,7 +313,7 @@ class P40ApiClient:
         # Get version info - Note: /version returns a JSON string (e.g., "2.3.0-SNAPSHOT")
         version = ""
         try:
-            async with async_timeout.timeout(API_TIMEOUT):
+            async with asyncio.timeout(API_TIMEOUT):
                 async with session.get(f"{self._base_url}/version", ssl=False) as response:
                     if response.status == 200:
                         version = await response.json()  # Returns a JSON string
@@ -337,8 +351,14 @@ class P40ApiClient:
             webconfigurl=f"https://{self._host}:8443",
         )
 
-    async def get_wallbox(self, serial_number: str | None = None) -> dict | None:
-        """Get wallbox information."""
+    async def get_wallbox(
+        self, serial_number: str | None = None, prefer: str | None = None
+    ) -> dict | None:
+        """Get a wallbox by serial number, or the host's own one.
+
+        A host can list several wallboxes; `prefer` names the serial number to pick from
+        that list. Without a match it is the first one.
+        """
         _LOGGER.debug("get_wallbox called with serial_number=%s", serial_number)
         if serial_number:
             _LOGGER.debug("Getting specific wallbox: %s", serial_number)
@@ -351,16 +371,12 @@ class P40ApiClient:
             response = await self._request("GET", "/v2/wallboxes")
             _LOGGER.debug("Wallboxes response: %s (type: %s)", response, type(response).__name__)
 
-            # Response is a dict with 'wallboxes' key containing the list
-            if response and isinstance(response, dict):
-                wallboxes = response.get("wallboxes", [])
-                if wallboxes and len(wallboxes) > 0:
-                    _LOGGER.debug("Returning first wallbox: %s", wallboxes[0])
-                    return wallboxes[0]
-            # Fallback: check if response is directly a list (for compatibility)
-            elif response and isinstance(response, list) and len(response) > 0:
-                _LOGGER.debug("Returning first wallbox from list: %s", response[0])
-                return response[0]
+            # A dict with the list under 'wallboxes', or the list itself
+            wallboxes = response.get("wallboxes") if isinstance(response, dict) else response
+            if wallboxes and isinstance(wallboxes, list):
+                return next(
+                    (w for w in wallboxes if w.get("serialNumber") == prefer), wallboxes[0]
+                )
 
             _LOGGER.warning("No wallboxes found in response, response=%s", response)
             return None
@@ -520,12 +536,6 @@ class P40ApiClient:
         """Remove a callback."""
         if callback in self._callbacks:
             self._callbacks.remove(callback)
-
-    async def start_polling(self, serial_number: str, interval: int = 5) -> None:
-        """Start polling for updates (for compatibility with UDP-based implementation)."""
-        # This would be implemented to periodically poll the API
-        # For now, this is a placeholder
-        pass
 
     async def reboot(self) -> bool:
         """Reboot the whole wallbox system (POST /v2/systems/reboot)."""

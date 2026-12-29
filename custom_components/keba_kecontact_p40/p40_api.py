@@ -250,15 +250,16 @@ class P40ApiClient:
 
         try:
             async with asyncio.timeout(API_TIMEOUT):
-                _LOGGER.debug("Sending %s request to %s with params=%s", method, url, params)
+                # No query values here: start-charging carries the RFID token in one
+                _LOGGER.debug("Sending %s request to %s", method, url)
                 async with session.request(
                     method, url, json=json_data, headers=headers, ssl=False, params=params
                 ) as response:
                     _LOGGER.debug("Response from %s: status=%s", path, response.status)
-                    if response.status in (200, 201):
-                        response_data = await response.json()
-                        _LOGGER.debug("Response data from %s: %s", path, response_data)
-                        return response_data
+                    # 202: the vendor's API description lists it next to 200 for a wallbox read
+                    if response.status in (200, 201, 202):
+                        # Not logged: session answers carry the RFID tokens
+                        return await response.json()
                     elif response.status == 401 and _retry_on_401:
                         # Token expired, try to refresh
                         # Normal: the access token lives 15 minutes.
@@ -279,8 +280,9 @@ class P40ApiClient:
                         )
                         return None
         except (asyncio.TimeoutError, aiohttp.ClientError) as err:
+            # aiohttp errors quote the whole URL, and a query can carry the RFID token
             _LOGGER.error("Error during request to %s: %s (type: %s)",
-                         path, err, type(err).__name__, exc_info=True)
+                         path, "details withheld" if params else err, type(err).__name__)
             return None
 
     async def get_device_info(self) -> P40DeviceInfo | None:
@@ -392,13 +394,14 @@ class P40ApiClient:
         meter = None
         if meter_data:
             meter = P40MeterInfo(
-                meter_value=meter_data.get("meterValue", 0),
-                total_active_power=meter_data.get("totalActivePower", 0),
-                total_power_factor=meter_data.get("totalPowerFactor", 0),
-                phases_supported=meter_data.get("phasesSupported", 0),
-                current_offered=meter_data.get("currentOffered", 0),
-                temperature=meter_data.get("temperature", 0),
-                lines=meter_data.get("lines", []),
+                # A reading the wallbox leaves out stays unknown: 0 would be a wrong reading
+                meter_value=meter_data.get("meterValue"),
+                total_active_power=meter_data.get("totalActivePower"),
+                total_power_factor=meter_data.get("totalPowerFactor"),
+                phases_supported=meter_data.get("phasesSupported"),
+                current_offered=meter_data.get("currentOffered"),
+                temperature=meter_data.get("temperature"),
+                lines=meter_data.get("lines") or [],
             )
 
         return P40WallboxState(
@@ -410,7 +413,7 @@ class P40ApiClient:
             session_active=data.get("sessionActive", False),
             meter=meter,
             max_phases=data.get("maxPhases", 3),
-            max_current=data.get("maxCurrent", 0),
+            max_current=data.get("maxCurrent"),
             phase_used=data.get("phaseUsed", ""),
             ip_address=data.get("ipAddress", ""),
             model=data.get("model", ""),
@@ -424,21 +427,32 @@ class P40ApiClient:
             permanently_locked=data.get("permanentlyLocked", False),
         )
 
-    async def start_charging(self, serial_number: str, token_id: str | None = None) -> bool:
-        """Start charging."""
-        json_data = {}
-        if token_id:
-            json_data["tokenId"] = token_id
+    @staticmethod
+    def _accepted(result: Any, serial_number: str | None = None) -> bool:
+        """Whether the wallbox took a command. Anything but an explicit yes counts as refused.
 
+        Commands answer {"acceptStatus": "ACCEPTED" | "REJECTED" | ...}. Start and stop answer
+        with the wallbox itself instead: pass its serial number to take that as a yes.
+        """
+        if not isinstance(result, dict):
+            return False
+        if "acceptStatus" in result:
+            return result["acceptStatus"] == "ACCEPTED"
+        return serial_number is not None and str(result.get("serialNumber")) == str(serial_number)
+
+    async def start_charging(self, serial_number: str, token_id: str | None = None) -> bool:
+        """Start charging, with the given token (the `id` query parameter) or the wallbox's default."""
         result = await self._request(
-            "POST", f"/v2/wallboxes/{serial_number}/start-charging", json_data
+            "POST",
+            f"/v2/wallboxes/{serial_number}/start-charging",
+            params={"id": token_id} if token_id else None,
         )
-        return result is not None
+        return self._accepted(result, serial_number)
 
     async def stop_charging(self, serial_number: str) -> bool:
         """Stop charging."""
         result = await self._request("POST", f"/v2/wallboxes/{serial_number}/stop-charging")
-        return result is not None
+        return self._accepted(result, serial_number)
 
     async def get_load_management_config(self, key: str | None = None) -> dict | None:
         """Get load management configuration.
@@ -469,7 +483,7 @@ class P40ApiClient:
         """
         json_data = {"configs": configs}
         result = await self._request("PUT", "/v2/configs/lmgmt/", json_data)
-        return result is not None
+        return self._accepted(result)
 
     def _parse_session(self, data: dict) -> P40SessionInfo:
         """Parse session data from API response."""
@@ -497,8 +511,8 @@ class P40ApiClient:
         limit: int = 10,
         order_field: str = "SESSION_START_DATE",
         order_dir: str = "DESC",
-    ) -> list[P40SessionInfo]:
-        """Get charging sessions.
+    ) -> list[P40SessionInfo] | None:
+        """Get charging sessions. None when the request failed.
 
         Args:
             serial_number: Filter by wallbox serial number
@@ -518,8 +532,8 @@ class P40ApiClient:
             params["filters"] = f"SOCKET_SERIAL_NUMBER={serial_number}"
 
         data = await self._request("GET", "/v2/sessions", params=params)
-        if not data:
-            return []
+        if data is None:
+            return None
 
         # API returns {'sessions': [...]} not a direct list
         sessions_list = data.get("sessions", []) if isinstance(data, dict) else data
@@ -539,7 +553,7 @@ class P40ApiClient:
 
     async def reboot(self) -> bool:
         """Reboot the whole wallbox system (POST /v2/systems/reboot)."""
-        return await self._request("POST", "/v2/systems/reboot") is not None
+        return self._accepted(await self._request("POST", "/v2/systems/reboot"))
 
     async def unlock_socket(self, serial_number: str) -> bool:
         """Unlock the charging socket (only for socket/plug versions, not cable versions).
@@ -551,4 +565,4 @@ class P40ApiClient:
             True if successful, False otherwise
         """
         result = await self._request("POST", f"/v2/wallboxes/{serial_number}/unlock")
-        return result is not None
+        return self._accepted(result)

@@ -13,7 +13,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
-from .p40_api import P40ApiClient, P40DeviceInfo, P40SessionInfo
+from .p40_api import P40ApiClient, P40DeviceInfo, P40MeterInfo, P40SessionInfo
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -23,7 +23,27 @@ _LOGGER = logging.getLogger(__name__)
 POLL_INTERVAL = 15  # seconds
 MAX_BACKOFF = 300  # seconds
 SLOW_REFRESH = 600  # seconds, safety refresh of sessions + load management config
+SLOW_RETRY = 60  # seconds, when the load management config could not be read
+# BLOCKED is an open session whose car is not drawing power (full, paused): still authorized
 ACTIVE_SESSION_STATES = ("INITIATED", "PWM_CHARGING", "BLOCKED")
+SESSION_LOOKUPS = 3  # polls to look for a session the wallbox reports but does not list yet
+
+
+def _scaled(value: float | None, divisor: int) -> float | None:
+    """A raw wallbox value in its entity's unit. The wallbox sends null for what it cannot read."""
+    return None if value is None else value / divisor
+
+
+def lmgmt_value(config: Any, key: str) -> int | None:
+    """One load management value. The wallbox answers {"configs": [{"key": ..., "value": "16000"}]}."""
+    pairs = config.get("configs") if isinstance(config, dict) else None
+    for pair in pairs or []:
+        if pair.get("key") == key:
+            try:
+                return int(pair.get("value"))
+            except (TypeError, ValueError):
+                return None
+    return None
 
 
 def next_poll_delay(delay: float, ok: bool) -> float:
@@ -70,6 +90,7 @@ class P40ChargingStation:
         self._last_completed_session: P40SessionInfo | None = None
         self._max_available_current: int | None = None  # in mA, from load management config
         self._last_state_key: tuple | None = None  # state when sessions were last fetched
+        self._session_lookups = 0  # polls in a row that found no session for an active wallbox
         self._next_slow_refresh = 0.0  # monotonic time of the next sessions + lmgmt refresh
 
     @property
@@ -86,10 +107,9 @@ class P40ChargingStation:
 
     async def _async_update_data(self) -> dict[str, Any]:
         """Coordinator update: poll the wallbox, back off while it fails."""
-        force, self._force_refresh = self._force_refresh, False
         ok, reason = False, "no valid answer from the wallbox"
         try:
-            ok = await self._update_state(force)
+            ok = await self._update_state()
         except Exception as err:  # noqa: BLE001 - any failure must still feed the backoff
             reason = repr(err)
         delay = next_poll_delay(self.coordinator.update_interval.total_seconds(), ok)
@@ -103,40 +123,58 @@ class P40ChargingStation:
         self._force_refresh |= force
         await self.coordinator.async_refresh()
 
-    async def _update_state(self, force: bool = False) -> bool:
-        """Update the state cache from the API. Returns False if the wallbox didn't answer.
-
-        force: also re-read sessions and load management config (after our own actions).
-        """
+    async def _update_state(self) -> bool:
+        """Update the state cache from the API. Returns False if the wallbox didn't answer."""
         async with self._update_lock:
-            return await self._update_state_locked(force)
+            return await self._update_state_locked()
 
-    async def _update_state_locked(self, force: bool) -> bool:
+    async def _update_state_locked(self) -> bool:
         state = await self._api.get_wallbox_state(self._serial_number)
         if not state:
             return False
+        # A forced refresh (after our own actions) also re-reads sessions and the load management
+        # config. It waits for a poll the wallbox answers, so a failed one cannot swallow it.
+        force, self._force_refresh = self._force_refresh, False
 
         now = time.monotonic()
         slow_due = force or now >= self._next_slow_refresh
         if slow_due:
-            self._next_slow_refresh = now + SLOW_REFRESH
-            # Store max_available_current in mA, will be converted to A when used
-            lmgmt_config = await self._api.get_load_management_config("max_available_current")
-            if lmgmt_config and "data" in lmgmt_config:
-                self._max_available_current = lmgmt_config["data"]
+            # mA. Unknown when the read fails (a limit set just before must not show the old
+            # value), and then read again soon.
+            self._max_available_current = lmgmt_value(
+                await self._api.get_load_management_config("max_available_current"),
+                "max_available_current",
+            )
+            self._next_slow_refresh = now + (
+                SLOW_RETRY if self._max_available_current is None else SLOW_REFRESH
+            )
+        if not state.session_active:
+            self._session_lookups = 0
 
         state_key = (state.state, state.session_active, state.vehicle_plugged)
         if slow_due or state_key != self._last_state_key:
             sessions = await self._api.get_sessions(self._serial_number, limit=5)
-            self._current_session, last_closed = split_sessions(sessions)
-            if last_closed:
-                self._last_completed_session = last_closed
-            # A just-started session may not be in the session list yet: retry on the next poll
-            if self._current_session or not state.session_active:
+            if sessions is None:
+                # The request failed: keep the sessions we know and ask again soon
+                self._next_slow_refresh = min(self._next_slow_refresh, now + SLOW_RETRY)
                 self._last_state_key = state_key
+            else:
+                self._current_session, last_closed = split_sessions(sessions)
+                if last_closed:
+                    self._last_completed_session = last_closed
+                # A just-started session may not be in the session list yet: look again on the
+                # next polls, whatever the state then (it may have ended meanwhile), but not
+                # forever (every request is logged on the wallbox, see above)
+                missing = state.session_active and not self._current_session
+                self._session_lookups = self._session_lookups + 1 if missing else 0
+                done = not missing or self._session_lookups >= SESSION_LOOKUPS
+                self._last_state_key = state_key if done else None
+            # Session IDs only: the sessions carry the RFID tokens
             _LOGGER.debug(
                 "Sessions for %s: current=%s, last completed=%s",
-                self._serial_number, self._current_session, self._last_completed_session,
+                self._serial_number,
+                self._current_session and self._current_session.id,
+                self._last_completed_session and self._last_completed_session.id,
             )
 
         # Map P40 state to the format expected by entities
@@ -147,43 +185,50 @@ class P40ChargingStation:
         self._state_cache["State_details"] = self._map_state_details(state.state)
         self._state_cache["Plug"] = 7 if state.vehicle_plugged else 0
         
-        # Meter values
-        if state.meter:
-            # meterValue is total energy (like odometer), convert mWh to kWh
-            self._state_cache["E total"] = state.meter.meter_value / 1000000
-            # Convert mW to kW (sensor expects kW)
-            self._state_cache["P"] = state.meter.total_active_power / 1000000
-            # Convert mA to A - currentOffered is what's being offered to the vehicle right now
-            self._state_cache["Curr offered"] = state.meter.current_offered / 1000
-            # For Curr user (used by Number entity), use max_available_current from load management
-            # This is the configured max current, not the current being offered
-            if self._max_available_current is not None:
-                self._state_cache["Curr user"] = self._max_available_current / 1000
-            else:
-                # Fallback to currentOffered if load management config not available
-                self._state_cache["Curr user"] = state.meter.current_offered / 1000
-            self._state_cache["Curr HW"] = state.max_current / 1000
-            # Power factor (cos phi * 1000, convert to decimal)
-            self._state_cache["PF"] = state.meter.total_power_factor / 1000
+        # The limit the number entity sets: the installation's maximum available current (load
+        # management). Unknown until read; the current offered right now is "Curr offered".
+        self._state_cache["Curr user"] = _scaled(self._max_available_current, 1000)
 
-            # P40-specific: Temperature in hundredths of degree to degrees
-            self._state_cache["Temperature"] = state.meter.temperature / 100
+        # Meter values. No meter in the answer reads like a meter of nulls: unknown, not stale.
+        meter = state.meter or P40MeterInfo(None, None, None, None, None, None, [])
+        # meterValue is total energy (like odometer), convert mWh to kWh
+        self._state_cache["E total"] = _scaled(meter.meter_value, 1000000)
+        # Convert mW to kW (sensor expects kW)
+        self._state_cache["P"] = _scaled(meter.total_active_power, 1000000)
+        # Convert mA to A - currentOffered is what's being offered to the vehicle right now
+        self._state_cache["Curr offered"] = _scaled(meter.current_offered, 1000)
+        # Power factor (cos phi * 1000, convert to decimal)
+        self._state_cache["PF"] = _scaled(meter.total_power_factor, 1000)
 
-            # P40-specific: Phases supported
-            self._state_cache["Phases Supported"] = state.meter.phases_supported
+        # P40-specific: Temperature in hundredths of degree to degrees
+        self._state_cache["Temperature"] = _scaled(meter.temperature, 100)
 
-            # Phase currents and voltages
-            for i, line in enumerate(state.meter.lines[:3], 1):
-                phase = line.get("socketPhase", f"L{i}")
-                # Convert mA to A
-                self._state_cache[f"I{i}"] = line.get("current", 0) / 1000
-                self._state_cache[f"U{i}"] = line.get("voltage", 0)
-        
+        # P40-specific: Phases supported
+        self._state_cache["Phases Supported"] = meter.phases_supported
+
+        # Phase currents and voltages, under the phase the wallbox names for each line; by
+        # position only when it names none. A phase that is not in the answer, or that the
+        # answer does not tell apart (no name, the same name twice), reads unknown.
+        lines = meter.lines[:3]
+        names = [line.get("socketPhase") for line in lines]
+        if not any(names):
+            names = ["L1", "L2", "L3"][: len(lines)]
+        for n in "123":
+            self._state_cache[f"I{n}"] = self._state_cache[f"U{n}"] = None
+        for name, line in zip(names, lines):
+            if name in ("L1", "L2", "L3") and names.count(name) == 1:
+                self._state_cache[f"I{name[1]}"] = _scaled(line.get("current"), 1000)  # mA to A
+                self._state_cache[f"U{name[1]}"] = line.get("voltage")
+
         # Max current and percentage
-        self._state_cache["Max curr"] = state.max_current / 1000  # Convert mA to A
-        if state.max_current > 0:
-            curr_user = self._state_cache.get("Curr user", 0)
-            self._state_cache["Max curr %"] = (curr_user / (state.max_current / 1000)) * 100
+        self._state_cache["Curr HW"] = self._state_cache["Max curr"] = _scaled(
+            state.max_current, 1000
+        )  # mA to A
+        self._state_cache["Max curr %"] = (
+            self._max_available_current / state.max_current * 100
+            if state.max_current and self._max_available_current is not None
+            else None
+        )
 
         # Digital outputs and inputs (optional fields in P40 API)
         self._state_cache["Output"] = 1 if state.x11active else 0
@@ -213,25 +258,32 @@ class P40ChargingStation:
         if self._current_session and self._current_session.start_date:
             self._state_cache["started"] = datetime.fromtimestamp(
                 self._current_session.start_date // 1000, tz=timezone.utc
-            ).isoformat()
+            )
         else:
             self._state_cache["started"] = None
         if self._last_completed_session and self._last_completed_session.end_date:
             self._state_cache["ended"] = datetime.fromtimestamp(
                 self._last_completed_session.end_date // 1000, tz=timezone.utc
-            ).isoformat()
+            )
         else:
             self._state_cache["ended"] = None
         self._state_cache["reason"] = self._last_completed_session.termination_reason if self._last_completed_session else None
 
         # Session energy in kWh. energyConsumed == live meter - session start meter (verified against
         # the wallbox's own logs), so it stays current without polling the sessions endpoint.
-        if self._current_session and state.meter:
+        if self._current_session or state.session_active:
+            # Unknown without a meter reading or while the session is not listed yet: neither
+            # the session record (as old as its last lookup) nor the last session's energy fits
             self._state_cache["E pres"] = (
-                state.meter.meter_value - self._current_session.starting_meter_value
-            ) / 1000000
-        elif self._current_session:
-            self._state_cache["E pres"] = self._current_session.energy_consumed / 1000000
+                (meter.meter_value - self._current_session.starting_meter_value) / 1000000
+                if self._current_session and meter.meter_value is not None
+                else None
+            )
+        elif self._last_completed_session:
+            # Like the P30: the last session's energy stays until the next session starts
+            self._state_cache["E pres"] = _scaled(
+                self._last_completed_session.energy_consumed, 1000000
+            )
         else:
             self._state_cache["E pres"] = 0
 
@@ -246,7 +298,9 @@ class P40ChargingStation:
 
         # Authorization - for P40, use session_active to determine if charging is authorized
         # Authreq=1 means "authorization required" (locked), Authreq=0 means "authorized" (unlocked)
-        # So we invert session_active: if session is active, we're authorized (Authreq=0)
+        # So we invert session_active: if session is active, we're authorized (Authreq=0).
+        # That holds for a BLOCKED session too (open and authorized, the car draws no power);
+        # stopping from outside closes the session (termination reason REMOTE), so it reads locked.
         self._state_cache["Authreq"] = 0 if state.session_active else 1
         # Also store the actual authorization_enabled setting
         self._state_cache["AuthON"] = state.authorization_enabled
@@ -312,25 +366,28 @@ class P40ChargingStation:
         if not await self._api.reboot():
             raise HomeAssistantError("The wallbox did not accept the restart request")
 
+    async def _command(self, request, what: str) -> None:
+        """Send a command, re-read the wallbox either way, raise if it was not accepted."""
+        accepted = await request
+        await self._refresh(force=True)
+        if not accepted:
+            raise HomeAssistantError(f"The wallbox did not accept the request to {what}")
+
     async def start(self, rfid: str | None = None) -> None:
         """Start charging."""
         # P40 uses token_id instead of RFID
         token_id = rfid if rfid else None
-        await self._api.start_charging(self._serial_number, token_id)
-        # Update state immediately
-        await self._refresh(force=True)
+        await self._command(
+            self._api.start_charging(self._serial_number, token_id), "start charging"
+        )
 
     async def stop(self, rfid: str | None = None) -> None:
         """Stop charging."""
-        await self._api.stop_charging(self._serial_number)
-        # Update state immediately
-        await self._refresh(force=True)
+        await self._command(self._api.stop_charging(self._serial_number), "stop charging")
 
     async def unlock_socket(self) -> None:
         """Unlock the charging socket."""
-        await self._api.unlock_socket(self._serial_number)
-        # Update state immediately
-        await self._refresh(force=True)
+        await self._command(self._api.unlock_socket(self._serial_number), "unlock the socket")
 
     async def request_data(self) -> None:
         """Request updated data from the charging station."""
@@ -341,8 +398,9 @@ class P40ChargingStation:
         # Convert A to mA
         current_ma = int(current * 1000)
         configs = [{"key": "max_available_current", "value": current_ma}]
-        await self._api.set_load_management_config(configs)
-        await self._refresh(force=True)
+        await self._command(
+            self._api.set_load_management_config(configs), f"set the current to {current:g} A"
+        )
 
     async def close(self) -> None:
         """Stop polling."""

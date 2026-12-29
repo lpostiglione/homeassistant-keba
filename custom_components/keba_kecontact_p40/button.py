@@ -15,6 +15,7 @@ from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
+from .const import CONF_RFID
 from .entity import KebaBaseEntity
 from .p40_charging_station import P40ChargingStation
 
@@ -47,8 +48,15 @@ class KebaButtonEntityDescription(ButtonEntityDescription):
     remote_function: Callable[[P40ChargingStation], Coroutine[Any, Any, Any]] | None = None
 
 
-# Starting and stopping a charge is the lock entity's job, so there are no buttons for it.
 BUTTON_TYPES: tuple[KebaButtonEntityDescription, ...] = (
+    # Like the stop button of the KEBA app. The start button needs the entry's RFID tag and
+    # is made in async_setup_entry.
+    KebaButtonEntityDescription(
+        key="stop_charging",
+        icon="mdi:stop",
+        name="Stop charging",
+        remote_function=lambda charging_station: charging_station.stop(),
+    ),
     KebaButtonEntityDescription(
         key="request_data",
         icon="mdi:refresh",
@@ -81,7 +89,14 @@ async def async_setup_entry(
 ) -> None:
     """Set up the KEBA P40 buttons from config entry."""
     charging_station = config_entry.runtime_data
-    button_types = list(BUTTON_TYPES)
+    rfid = config_entry.options.get(CONF_RFID)
+    start = KebaButtonEntityDescription(
+        key="start_charging",
+        icon="mdi:play",
+        name="Start charging",
+        remote_function=lambda charging_station: charging_station.start(rfid),
+    )
+    button_types = [start, *BUTTON_TYPES]
     model = charging_station.get_value("Model") or ""
     if _is_socket_version(model):
         _LOGGER.debug("P40 model %s is a socket version, adding unlock button", model)

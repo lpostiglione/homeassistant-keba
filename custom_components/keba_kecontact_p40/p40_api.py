@@ -62,7 +62,7 @@ class P40WallboxState:
     authorization_enabled: bool | None
     session_active: bool | None
     meter: P40MeterInfo | None
-    max_phases: int
+    max_phases: int | None
     max_current: int | None  # mA
     phase_used: str | None
     ip_address: str
@@ -434,7 +434,7 @@ class P40ApiClient:
             authorization_enabled=data.get("authorizationEnabled"),
             session_active=data.get("sessionActive"),
             meter=meter,
-            max_phases=data.get("maxPhases", 3),
+            max_phases=data.get("maxPhases"),  # no guess: the power limit is reckoned from it
             max_current=data.get("maxCurrent"),
             phase_used=data.get("phaseUsed"),
             ip_address=data.get("ipAddress", ""),
@@ -474,6 +474,15 @@ class P40ApiClient:
         """Stop charging."""
         result = await self._request("POST", f"/v2/wallboxes/{serial_number}/stop-charging")
         return self._accepted(result, serial_number)
+
+    async def change_availability(self, serial_number: str, available: bool) -> bool:
+        """Put the wallbox in service, or out of it (its state is UNAVAILABLE then)."""
+        result = await self._request(
+            "POST",
+            f"/v2/wallboxes/{serial_number}/change-availability",
+            {"available": available},
+        )
+        return self._accepted(result, serial_number)  # it answers with the wallbox itself
 
     async def get_load_management_config(self, key: str | None = None) -> dict | None:
         """Get load management configuration.

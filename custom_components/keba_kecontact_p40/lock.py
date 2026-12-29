@@ -1,4 +1,8 @@
-"""Support for KEBA charging station switch."""
+"""The lock of earlier versions: unlocking starts a charging session, locking stops it.
+
+The start and stop buttons do the same under their own names. The lock stays for setups that
+have it, is off in new ones, and goes with version 6.
+"""
 
 from typing import Any
 
@@ -20,7 +24,12 @@ async def async_setup_entry(
     """Set up the KEBA P40 lock from config entry."""
     charging_station = entry.runtime_data
     entities: list[KebaLock] = []
-    lock_description = LockEntityDescription(key="Authreq", name="Authentication")
+    lock_description = LockEntityDescription(
+        key="Authreq",
+        name="Authentication",
+        # Stays on where the entity registry knows it already: it has automations there
+        entity_registry_enabled_default=False,
+    )
 
     additional_args = {}
     if entry.options.get(CONF_RFID):

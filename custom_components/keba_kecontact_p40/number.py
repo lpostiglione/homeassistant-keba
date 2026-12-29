@@ -1,13 +1,19 @@
 """Number entities for keba."""
 
-from homeassistant.components.number import NumberEntity, NumberEntityDescription
+from homeassistant.components.number import (
+    NumberDeviceClass,
+    NumberEntity,
+    NumberEntityDescription,
+)
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import UnitOfElectricCurrent
+from homeassistant.const import EntityCategory, UnitOfElectricCurrent, UnitOfPower
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .entity import KebaBaseEntity
-from .p40_charging_station import P40ChargingStation
+
+MIN_CURRENT = 6  # A, the technical minimum
+MAX_CURRENT = 32  # A, the highest P40 rating
 
 
 async def async_setup_entry(
@@ -15,32 +21,33 @@ async def async_setup_entry(
     config_entry: ConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
-    """Set up the KEBA P40 number from config entry."""
+    """Set up the KEBA P40 numbers from config entry."""
     charging_station = config_entry.runtime_data
-
-    entities: list[KebaNumber] = []
-    number_description = NumberEntityDescription(
+    # Two views of one setting, the installation's maximum available current: changing one
+    # moves the other. Only the power is a configuration entity: an action that targets the
+    # wallbox as a device goes on setting the current, and never both with one value.
+    current = NumberEntityDescription(
         key="Curr user",
-        name="Charging current",
+        name="Charging current limit",
         native_unit_of_measurement=UnitOfElectricCurrent.AMPERE,
-        native_min_value=6,  # technical minimum
-        native_max_value=32,  # the highest P40 rating, until the wallbox reports its own
+        native_min_value=MIN_CURRENT,
+        native_max_value=MAX_CURRENT,  # until the wallbox reports its own
         native_step=1,  # technically possible step
     )
-    entities.extend([KebaNumber(charging_station, number_description)])
-    async_add_entities(entities, True)
+    power = NumberEntityDescription(
+        key="Power limit",
+        name="Charging power limit",
+        native_unit_of_measurement=UnitOfPower.KILO_WATT,
+        device_class=NumberDeviceClass.POWER,
+        entity_category=EntityCategory.CONFIG,
+    )
+    async_add_entities(
+        [KebaNumber(charging_station, current), KebaPowerLimit(charging_station, power)], True
+    )
 
 
 class KebaNumber(KebaBaseEntity, NumberEntity):
-    """Representation of a keba Number entity."""
-
-    def __init__(
-        self,
-        charging_station: P40ChargingStation,
-        description: NumberEntityDescription,
-    ) -> None:
-        """Initialize the number entity."""
-        super().__init__(charging_station, description)
+    """The charging current limit, in A."""
 
     async def async_update(self) -> None:
         """Update the number with latest cached states from the device."""
@@ -54,3 +61,26 @@ class KebaNumber(KebaBaseEntity, NumberEntity):
     async def async_set_native_value(self, value: float) -> None:
         """Set a new value."""
         await self._charging_station.set_current_max_permanent(current=value)
+
+
+class KebaPowerLimit(KebaBaseEntity, NumberEntity):
+    """The same limit as a power in kW, as the KEBA app shows it. One step is one ampere."""
+
+    _max_current = MAX_CURRENT  # A, until the wallbox reports its own
+
+    async def async_update(self) -> None:
+        """Update value and range: both follow the voltage and the phases in use."""
+        get = self._charging_station.get_value
+        if value := get("Curr HW"):  # as the current number: a limit once known stays
+            self._max_current = int(value)
+        if per_ampere := get("kW per A"):
+            # Whole watts, not rounded further: the bounds must come back as 6 A and the
+            # wallbox's own limit, also at 228 V.
+            self._attr_native_step = per_ampere
+            self._attr_native_min_value = round(MIN_CURRENT * per_ampere, 3)
+            self._attr_native_max_value = round(self._max_current * per_ampere, 3)
+        self._attr_native_value = get(self.entity_description.key)
+
+    async def async_set_native_value(self, value: float) -> None:
+        """Set the whole amperes that stay within this power."""
+        await self._charging_station.set_power_max_permanent(value)

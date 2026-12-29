@@ -696,9 +696,9 @@ async def test_the_two_limits_show_the_same_setting_after_either_is_changed(hass
         hass, SimpleNamespace(runtime_data=cs), lambda entities, update=False: numbers.extend(entities)
     )
     current, power = numbers
-    # an action on the wallbox as a device reaches the current only (config entities are
+    # an action on the wallbox as a device reaches the power only (config entities are
     # left out of device targets), so one value never goes to both
-    assert (current.entity_category, power.entity_category) == (None, EntityCategory.CONFIG)
+    assert (current.entity_category, power.entity_category) == (EntityCategory.CONFIG, None)
 
     async def shown():
         await current.async_update()
@@ -780,7 +780,7 @@ async def test_start_and_stop_buttons_send_what_the_lock_sent(hass):
     await cs.close()
 
 
-async def test_the_lock_stays_for_setups_that_have_it_and_is_off_in_new_ones(
+async def test_the_lock_and_the_current_limit_stay_for_setups_that_have_them_and_are_off_in_new_ones(
     hass, enable_custom_integrations
 ):
     had_it = MockConfigEntry(domain=DOMAIN, unique_id="1", data={"host": "wb"})
@@ -788,6 +788,7 @@ async def test_the_lock_stays_for_setups_that_have_it_and_is_off_in_new_ones(
     had_it.add_to_hass(hass)
     ent_reg = er.async_get(hass)
     ent_reg.async_get_or_create("lock", DOMAIN, f"{DOMAIN}-1-Authreq", config_entry=had_it)
+    ent_reg.async_get_or_create("number", DOMAIN, f"{DOMAIN}-1-Curr user", config_entry=had_it)
     with patch(f"{PKG}.P40ApiClient", SetupApi):
         assert await hass.config_entries.async_setup(had_it.entry_id)
         await hass.async_block_till_done()
@@ -797,18 +798,20 @@ async def test_the_lock_stays_for_setups_that_have_it_and_is_off_in_new_ones(
             assert await hass.config_entries.async_setup(new.entry_id)
             await hass.async_block_till_done()
             assert await hass.config_entries.async_unload(new.entry_id)
-    locks = {
-        e.unique_id: e.disabled_by for e in ent_reg.entities.values() if e.domain == "lock"
-    }
-    assert locks == {
-        f"{DOMAIN}-1-Authreq": None,
-        f"{DOMAIN}-2-Authreq": er.RegistryEntryDisabler.INTEGRATION,
-    }
+    off = er.RegistryEntryDisabler.INTEGRATION
+    for domain, key in (("lock", "Authreq"), ("number", "Curr user")):
+        disabled = {
+            e.unique_id: e.disabled_by
+            for e in ent_reg.entities.values()
+            if e.domain == domain and e.unique_id.endswith(f"-{key}")
+        }
+        assert disabled == {f"{DOMAIN}-1-{key}": None, f"{DOMAIN}-2-{key}": off}
     # what replaces it is there in both
     for serial in ("1", "2"):
         for domain, key in (("button", "start_charging"), ("button", "stop_charging"),
                             ("switch", "In service"), ("number", "Power limit")):
-            assert ent_reg.async_get_entity_id(domain, DOMAIN, f"{DOMAIN}-{serial}-{key}")
+            entity_id = ent_reg.async_get_entity_id(domain, DOMAIN, f"{DOMAIN}-{serial}-{key}")
+            assert ent_reg.async_get(entity_id).disabled_by is None  # and switched on
 
 
 def test_lmgmt_value_reads_the_answer_of_the_wallbox():

@@ -25,7 +25,8 @@ What the other one has and this one leaves out: a pause button. It writes a 0 A 
 - Binary sensors for plugged in, charging and session active
 - Buttons **Start charging** and **Stop charging**, like the ones in the KEBA app. Start opens a charging session, with your RFID tag if you stored one. Stop ends it. What the wallbox is doing shows on the status, charging and session sensors
 - A switch **In service**. Off takes the wallbox out of service: nobody can start a session until you switch it on again, and the status reads "out of service"
-- Two numbers for the charging limit, one in A and one in kW. Both **write** the installation's "maximum available current" to the wallbox, the same setting the KEBA app changes, so changing one moves the other. The wallbox keeps it until it is changed again. The power is the current times the nominal voltage times the phases in use, as in the KEBA app. A power you enter is rounded down to whole amperes
+- A number **Charging power limit** in kW, as in the KEBA app. It **writes** the installation's "maximum available current" to the wallbox, the same setting the app changes, and the wallbox keeps it until it is changed again. The power is the current times the nominal voltage times the phases in use. A power you enter is rounded down to whole amperes
+- The same limit in A, as **Charging current limit** under Configuration. Changing one moves the other. Setups from before version 5.4 have it switched on, new ones switch it on in the entity's settings. An action that sets numbers on the wallbox as a whole device or area reaches the power limit, not this one
 - Buttons to refresh, to **restart the wallbox** and, on socket models, to unlock the socket
 - Setups from before version 5.4 keep their lock: unlocking starts a session, locking stops it, as the two buttons do. New setups have it switched off, and version 6 removes it
 - A diagnostics download on the integration's page, without the password, the RFID tags, the address, the serial number and the name you gave the wallbox
@@ -81,7 +82,7 @@ The move keeps your device and your entities with their IDs, names, areas and hi
 
 What changes for a P40:
 
-- The `keba.*` services are gone. They never reached a P40. Use the charging limit numbers and the start and stop buttons instead.
+- The `keba.*` services are gone. They never reached a P40. Use the charging power limit and the start and stop buttons instead.
 - A command the wallbox refuses now raises an error, which stops an automation at that step. Before, it was ignored.
 - The charging current limit shows the limit that is set, not the current offered at the moment.
 - Session energy keeps the last session's value until the next session starts.

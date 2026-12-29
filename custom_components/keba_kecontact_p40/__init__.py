@@ -2,15 +2,15 @@
 
 import logging
 
-from homeassistant.config_entries import ConfigEntry, ConfigEntryState
+from homeassistant.config_entries import SOURCE_IGNORE, ConfigEntry, ConfigEntryState
 from homeassistant.const import CONF_HOST, CONF_PASSWORD, Platform
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryError, ConfigEntryNotReady
 from homeassistant.helpers import device_registry as dr, entity_registry as er
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
-from .const import CONF_TAKE_OVER, DOMAIN, OLD_DOMAIN, REMOVED_ENTITIES, bare
-from .p40_api import P40ApiClient, P40AuthError
+from .const import CONF_FINGERPRINT, CONF_TAKE_OVER, DOMAIN, OLD_DOMAIN, REMOVED_ENTITIES, bare
+from .p40_api import P40ApiClient, P40AuthError, certificate_fingerprint
 from .p40_charging_station import P40ChargingStation
 
 _LOGGER = logging.getLogger(__name__)
@@ -100,13 +100,22 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     host = entry.data[CONF_HOST]
     # An earlier version could store one wallbox with and without quotes around its serial
     # number. Only one of the two may poll it.
-    if entry.unique_id != bare(entry.unique_id) and hass.config_entries.async_entry_for_domain_unique_id(
-        DOMAIN, bare(entry.unique_id)
-    ):
+    twin = hass.config_entries.async_entry_for_domain_unique_id(DOMAIN, bare(entry.unique_id))
+    if entry.unique_id != bare(entry.unique_id) and twin and twin.source != SOURCE_IGNORE:
         raise ConfigEntryError("This wallbox has a second entry. Remove one of the two.")
 
-    # The wallbox has a self-signed certificate
-    api_client = P40ApiClient(host, async_get_clientsession(hass, verify_ssl=False))
+    fingerprint = entry.data.get(CONF_FINGERPRINT)
+    if not fingerprint:
+        # Set up before version 5.3: the certificate it shows now is the one to expect
+        try:
+            fingerprint = await certificate_fingerprint(host)
+        except (OSError, TimeoutError) as err:
+            raise ConfigEntryNotReady(f"{host} not reachable: {err!r}") from err
+        hass.config_entries.async_update_entry(
+            entry, data={**entry.data, CONF_FINGERPRINT: fingerprint}
+        )
+
+    api_client = P40ApiClient(host, async_get_clientsession(hass, verify_ssl=False), fingerprint)
     try:
         if not await api_client.is_p40():  # before the password goes to it
             raise ConfigEntryNotReady(f"{host} does not answer like a P40")

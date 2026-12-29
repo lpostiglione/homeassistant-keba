@@ -13,7 +13,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
-from .p40_api import P40ApiClient, P40DeviceInfo, P40SessionInfo
+from .p40_api import P40ApiClient, P40DeviceInfo, P40MeterInfo, P40SessionInfo
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -23,6 +23,7 @@ _LOGGER = logging.getLogger(__name__)
 POLL_INTERVAL = 15  # seconds
 MAX_BACKOFF = 300  # seconds
 SLOW_REFRESH = 600  # seconds, safety refresh of sessions + load management config
+SLOW_RETRY = 60  # seconds, when the load management config could not be read
 # BLOCKED is an open session whose car is not drawing power (full, paused): still authorized
 ACTIVE_SESSION_STATES = ("INITIATED", "PWM_CHARGING", "BLOCKED")
 SESSION_LOOKUPS = 3  # polls to look for a session the wallbox reports but does not list yet
@@ -139,13 +140,17 @@ class P40ChargingStation:
         now = time.monotonic()
         slow_due = force or now >= self._next_slow_refresh
         if slow_due:
-            self._next_slow_refresh = now + SLOW_REFRESH
-            limit = lmgmt_value(
+            # mA. Unknown when the read fails (a limit set just before must not show the old
+            # value), and then read again soon.
+            self._max_available_current = lmgmt_value(
                 await self._api.get_load_management_config("max_available_current"),
                 "max_available_current",
             )
-            if limit is not None:
-                self._max_available_current = limit  # mA
+            self._next_slow_refresh = now + (
+                SLOW_RETRY if self._max_available_current is None else SLOW_REFRESH
+            )
+        if not state.session_active:
+            self._session_lookups = 0
 
         state_key = (state.state, state.session_active, state.vehicle_plugged)
         if slow_due or state_key != self._last_state_key:
@@ -176,33 +181,39 @@ class P40ChargingStation:
         # management). Unknown until read; the current offered right now is "Curr offered".
         self._state_cache["Curr user"] = _scaled(self._max_available_current, 1000)
 
-        # Meter values
-        if state.meter:
-            # meterValue is total energy (like odometer), convert mWh to kWh
-            self._state_cache["E total"] = _scaled(state.meter.meter_value, 1000000)
-            # Convert mW to kW (sensor expects kW)
-            self._state_cache["P"] = _scaled(state.meter.total_active_power, 1000000)
-            # Convert mA to A - currentOffered is what's being offered to the vehicle right now
-            self._state_cache["Curr offered"] = _scaled(state.meter.current_offered, 1000)
-            self._state_cache["Curr HW"] = state.max_current / 1000
-            # Power factor (cos phi * 1000, convert to decimal)
-            self._state_cache["PF"] = _scaled(state.meter.total_power_factor, 1000)
+        # Meter values. No meter in the answer reads like a meter of nulls: unknown, not stale.
+        meter = state.meter or P40MeterInfo(None, None, None, None, None, None, [])
+        # meterValue is total energy (like odometer), convert mWh to kWh
+        self._state_cache["E total"] = _scaled(meter.meter_value, 1000000)
+        # Convert mW to kW (sensor expects kW)
+        self._state_cache["P"] = _scaled(meter.total_active_power, 1000000)
+        # Convert mA to A - currentOffered is what's being offered to the vehicle right now
+        self._state_cache["Curr offered"] = _scaled(meter.current_offered, 1000)
+        # Power factor (cos phi * 1000, convert to decimal)
+        self._state_cache["PF"] = _scaled(meter.total_power_factor, 1000)
 
-            # P40-specific: Temperature in hundredths of degree to degrees
-            self._state_cache["Temperature"] = _scaled(state.meter.temperature, 100)
+        # P40-specific: Temperature in hundredths of degree to degrees
+        self._state_cache["Temperature"] = _scaled(meter.temperature, 100)
 
-            # P40-specific: Phases supported
-            self._state_cache["Phases Supported"] = state.meter.phases_supported
+        # P40-specific: Phases supported
+        self._state_cache["Phases Supported"] = meter.phases_supported
 
-            # Phase currents and voltages, under the phase the wallbox names (else by position)
-            for i, line in enumerate(state.meter.lines[:3], 1):
-                phase = line.get("socketPhase")
-                n = phase[1] if phase in ("L1", "L2", "L3") else i
-                self._state_cache[f"I{n}"] = _scaled(line.get("current"), 1000)  # mA to A
-                self._state_cache[f"U{n}"] = line.get("voltage")
+        # Phase currents and voltages: under the phases the wallbox names when it names every
+        # line, else by position. A phase that is not in the answer reads unknown.
+        lines = meter.lines[:3]
+        names = [line.get("socketPhase") for line in lines]
+        named = len(set(names)) == len(names) and all(n in ("L1", "L2", "L3") for n in names)
+        for n in "123":
+            self._state_cache[f"I{n}"] = self._state_cache[f"U{n}"] = None
+        for i, line in enumerate(lines, 1):
+            n = names[i - 1][1] if named else i
+            self._state_cache[f"I{n}"] = _scaled(line.get("current"), 1000)  # mA to A
+            self._state_cache[f"U{n}"] = line.get("voltage")
 
         # Max current and percentage
-        self._state_cache["Max curr"] = state.max_current / 1000  # Convert mA to A
+        self._state_cache["Curr HW"] = self._state_cache["Max curr"] = _scaled(
+            state.max_current, 1000
+        )  # mA to A
         self._state_cache["Max curr %"] = (
             self._max_available_current / state.max_current * 100
             if state.max_current and self._max_available_current is not None
@@ -250,12 +261,14 @@ class P40ChargingStation:
 
         # Session energy in kWh. energyConsumed == live meter - session start meter (verified against
         # the wallbox's own logs), so it stays current without polling the sessions endpoint.
-        if self._current_session and state.meter and state.meter.meter_value is not None:
+        if self._current_session or state.session_active:
+            # Unknown without a meter reading or while the session is not listed yet: neither
+            # the session record (as old as its last lookup) nor the last session's energy fits
             self._state_cache["E pres"] = (
-                state.meter.meter_value - self._current_session.starting_meter_value
-            ) / 1000000
-        elif self._current_session:
-            self._state_cache["E pres"] = _scaled(self._current_session.energy_consumed, 1000000)
+                (meter.meter_value - self._current_session.starting_meter_value) / 1000000
+                if self._current_session and meter.meter_value is not None
+                else None
+            )
         elif self._last_completed_session:
             # Like the P30: the last session's energy stays until the next session starts
             self._state_cache["E pres"] = _scaled(

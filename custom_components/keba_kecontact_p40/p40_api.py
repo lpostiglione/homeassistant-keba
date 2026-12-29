@@ -250,7 +250,8 @@ class P40ApiClient:
 
         try:
             async with asyncio.timeout(API_TIMEOUT):
-                _LOGGER.debug("Sending %s request to %s with params=%s", method, url, params)
+                # No query values here: start-charging carries the RFID token in one
+                _LOGGER.debug("Sending %s request to %s", method, url)
                 async with session.request(
                     method, url, json=json_data, headers=headers, ssl=False, params=params
                 ) as response:
@@ -411,7 +412,7 @@ class P40ApiClient:
             session_active=data.get("sessionActive", False),
             meter=meter,
             max_phases=data.get("maxPhases", 3),
-            max_current=data.get("maxCurrent") or 0,
+            max_current=data.get("maxCurrent"),
             phase_used=data.get("phaseUsed", ""),
             ip_address=data.get("ipAddress", ""),
             model=data.get("model", ""),
@@ -426,14 +427,17 @@ class P40ApiClient:
         )
 
     @staticmethod
-    def _accepted(result: Any) -> bool:
-        """Whether the wallbox took a command: a success status and no refusal in the answer.
+    def _accepted(result: Any, serial_number: str | None = None) -> bool:
+        """Whether the wallbox took a command. Anything but an explicit yes counts as refused.
 
-        Some commands answer with the wallbox, others with {"acceptStatus": "ACCEPTED" | "REJECTED" | ...}.
+        Commands answer {"acceptStatus": "ACCEPTED" | "REJECTED" | ...}. Start and stop answer
+        with the wallbox itself instead: pass its serial number to take that as a yes.
         """
-        if result is None:
+        if not isinstance(result, dict):
             return False
-        return not isinstance(result, dict) or result.get("acceptStatus", "ACCEPTED") == "ACCEPTED"
+        if "acceptStatus" in result:
+            return result["acceptStatus"] == "ACCEPTED"
+        return serial_number is not None and str(result.get("serialNumber")) == str(serial_number)
 
     async def start_charging(self, serial_number: str, token_id: str | None = None) -> bool:
         """Start charging, with the given token (the `id` query parameter) or the wallbox's default."""
@@ -442,12 +446,12 @@ class P40ApiClient:
             f"/v2/wallboxes/{serial_number}/start-charging",
             params={"id": token_id} if token_id else None,
         )
-        return self._accepted(result)
+        return self._accepted(result, serial_number)
 
     async def stop_charging(self, serial_number: str) -> bool:
         """Stop charging."""
         result = await self._request("POST", f"/v2/wallboxes/{serial_number}/stop-charging")
-        return self._accepted(result)
+        return self._accepted(result, serial_number)
 
     async def get_load_management_config(self, key: str | None = None) -> dict | None:
         """Get load management configuration.

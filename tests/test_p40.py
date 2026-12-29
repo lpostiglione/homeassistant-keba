@@ -268,6 +268,7 @@ async def test_failed_session_request_and_left_out_readings_are_not_empty_answer
     # Flags the wallbox leaves out are unknown, not "off"
     assert (state.vehicle_plugged, state.session_active, state.x11active) == (None,) * 3
     assert (state.phase_used, state.model) == (None, None)  # not an empty text
+    assert state.max_phases is None  # not three: the power limit is reckoned from it
     session = client._parse_session({})
     assert (session.id, session.energy_consumed) == (None, None)  # not session 0 with 0 Wh
     aioclient_mock.clear_requests()
@@ -614,6 +615,8 @@ async def test_unknown_hardware_limit_leaves_the_number_usable(hass):
         ("L1_L2_L3", "230", "16000", 0.69, 11.04, 11.0, 15000),  # the amperes that stay within
         ("L2", "230", "10000", 0.23, 2.3, 3.68, 16000),  # a car on one phase
         ("", "230", "16000", 0.69, 11.04, 6.9, 10000),  # before a car says: all the wallbox has
+        ("L1_L2_L3", "228", "16000", 0.684, 10.944, 4.104, 6000),  # the lowest it offers: 6 A
+        ("L1_L2_L3", "228", "16000", 0.684, 10.944, 10.944, 16000),  # the highest: 16 A
         ("L1_L2_L3", None, "16000", None, None, 11.04, None),  # no voltage: no guess
     ],
 )
@@ -642,10 +645,72 @@ async def test_power_limit_is_the_current_limit_reckoned_as_the_app_does(
     else:
         # one step is one ampere; the range is 6 A to the wallbox's own 16 A
         assert (numbers[1].native_step, numbers[1].native_min_value, numbers[1].native_max_value) == (
-            per_ampere, round(6 * per_ampere, 2), round(16 * per_ampere, 2)
+            per_ampere, round(6 * per_ampere, 3), round(16 * per_ampere, 3)
         )
         await numbers[1].async_set_native_value(asked)
         assert fake.commands == [([{"key": "max_available_current", "value": written}],)]
+    await cs.close()
+
+
+async def test_power_limit_guesses_neither_the_phases_nor_a_higher_ceiling(hass):
+    from custom_components.keba_kecontact_p40 import number as number_platform
+
+    fake = FakeApi()
+    # a 16 A wallbox; then one poll without its limit; then one without any word on phases
+    fake.states = [_state(), _state(max_current=None), _state(max_phases=None)]
+    cs = _station(hass, fake)
+    cs._device_info = api.P40DeviceInfo(device_id="1")
+    numbers = []
+    await number_platform.async_setup_entry(
+        hass, SimpleNamespace(runtime_data=cs), lambda entities, update=False: numbers.extend(entities)
+    )
+    power = numbers[1]
+    seen = []
+    for _ in range(3):
+        await cs.coordinator.async_refresh()
+        await power.async_update()
+        seen.append((power.native_max_value, power.native_value))
+    assert seen == [(11.04, 11.04), (11.04, 11.04), (11.04, None)]  # never 22.08 (32 A)
+    with pytest.raises(HomeAssistantError):
+        await power.async_set_native_value(11.04)
+    assert fake.commands == []
+    await cs.close()
+
+
+async def test_the_two_limits_show_the_same_setting_after_either_is_changed(hass):
+    from custom_components.keba_kecontact_p40 import number as number_platform
+    from homeassistant.const import EntityCategory
+
+    fake = FakeApi()
+    fake.states = [_state(phase_used="L1_L2_L3")] * 3
+
+    async def write(configs):  # a wallbox that keeps what it is told
+        fake.limit = str(configs[0]["value"])
+        return True
+
+    fake.set_load_management_config = write
+    cs = _station(hass, fake)
+    cs._device_info = api.P40DeviceInfo(device_id="1")
+    numbers = []
+    await number_platform.async_setup_entry(
+        hass, SimpleNamespace(runtime_data=cs), lambda entities, update=False: numbers.extend(entities)
+    )
+    current, power = numbers
+    # an action on the wallbox as a device reaches the current only (config entities are
+    # left out of device targets), so one value never goes to both
+    assert (current.entity_category, power.entity_category) == (None, EntityCategory.CONFIG)
+
+    async def shown():
+        await current.async_update()
+        await power.async_update()
+        return current.native_value, power.native_value
+
+    await cs.coordinator.async_refresh()
+    assert await shown() == (16.0, 11.04)
+    await power.async_set_native_value(6.9)
+    assert await shown() == (10.0, 6.9)
+    await current.async_set_native_value(8)
+    assert await shown() == (8.0, 5.52)
     await cs.close()
 
 
@@ -702,9 +767,16 @@ async def test_start_and_stop_buttons_send_what_the_lock_sent(hass):
         lambda entities, update=False: buttons.extend(entities),
     )
     by_key = {button.entity_description.key: button for button in buttons}
+    sent = []  # by name: stop and socket unlock take the same arguments
+    for name in ("start_charging", "stop_charging", "unlock_socket", "change_availability"):
+        async def record(*args, name=name):
+            sent.append((name, *args))
+            return True
+
+        setattr(fake, name, record)
     await by_key["start_charging"].async_press()  # with the tag the owner stored
     await by_key["stop_charging"].async_press()
-    assert fake.commands == [("1", "0a1b2c3d"), ("1",)]
+    assert sent == [("start_charging", "1", "0a1b2c3d"), ("stop_charging", "1")]
     await cs.close()
 
 

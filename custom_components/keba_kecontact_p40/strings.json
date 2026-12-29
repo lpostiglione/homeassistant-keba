@@ -52,7 +52,7 @@
           "rfid": "RFID tag (optional)"
         },
         "data_description": {
-          "rfid": "Sent when the lock is unlocked, to start charging with this tag. The wallbox must know the tag. Leave empty to start without one."
+          "rfid": "Sent by \"Start charging\" (and by unlocking the lock of earlier versions), to start charging with this tag. The wallbox must know the tag. Leave empty to start without one."
         }
       }
     }

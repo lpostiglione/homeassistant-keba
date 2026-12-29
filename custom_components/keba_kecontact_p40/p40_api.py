@@ -62,7 +62,7 @@ class P40WallboxState:
     authorization_enabled: bool | None
     session_active: bool | None
     meter: P40MeterInfo | None
-    max_phases: int
+    max_phases: int | None
     max_current: int | None  # mA
     phase_used: str | None
     ip_address: str
@@ -434,7 +434,7 @@ class P40ApiClient:
             authorization_enabled=data.get("authorizationEnabled"),
             session_active=data.get("sessionActive"),
             meter=meter,
-            max_phases=data.get("maxPhases", 3),
+            max_phases=data.get("maxPhases"),  # no guess: the power limit is reckoned from it
             max_current=data.get("maxCurrent"),
             phase_used=data.get("phaseUsed"),
             ip_address=data.get("ipAddress", ""),

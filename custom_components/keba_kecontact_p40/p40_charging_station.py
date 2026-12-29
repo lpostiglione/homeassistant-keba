@@ -206,7 +206,7 @@ class P40ChargingStation:
             phases * self._nominal_voltage / 1000 if phases and self._nominal_voltage else None
         )
         self._state_cache["Power limit"] = (
-            round(self._max_available_current / 1000 * per_ampere, 2)
+            round(self._max_available_current / 1000 * per_ampere, 3)  # whole watts
             if per_ampere and self._max_available_current is not None
             else None
         )

@@ -52,7 +52,7 @@
           "rfid": "RFID-Tag (optional)"
         },
         "data_description": {
-          "rfid": "Wird beim Entsperren des Schlosses gesendet, um das Laden mit diesem Tag zu starten. Die Wallbox muss den Tag kennen. Leer lassen, um ohne Tag zu starten."
+          "rfid": "Wird von \"Start charging\" gesendet (und beim Entsperren des Schlosses früherer Versionen), um das Laden mit diesem Tag zu starten. Die Wallbox muss den Tag kennen. Leer lassen, um ohne Tag zu starten."
         }
       }
     }

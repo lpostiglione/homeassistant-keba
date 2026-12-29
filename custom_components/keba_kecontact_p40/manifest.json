@@ -9,5 +9,6 @@
   "iot_class": "local_polling",
   "issue_tracker": "https://github.com/lpostiglione/homeassistant-keba/issues",
   "requirements": [],
-  "version": "5.2.0"
+  "version": "5.3.0",
+  "zeroconf": ["_rest-P40-keba-wallbox._tcp.local."]
 }

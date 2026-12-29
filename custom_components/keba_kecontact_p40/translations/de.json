@@ -3,6 +3,8 @@
     "abort": {
       "already_configured": "Diese Ladestation ist bereits eingerichtet. Sie verwendet jetzt die eingegebene Adresse und das eingegebene Passwort.",
       "already_in_progress": "Die Einrichtung dieser Ladestation läuft bereits.",
+      "certificate_accepted": "Das neue Zertifikat wurde gespeichert.",
+      "invalid_discovery": "Die Ankündigung nennt keine Seriennummer.",
       "reauth_successful": "Das neue Passwort wurde gespeichert.",
       "unique_id_mismatch": "Unter dieser Adresse antwortet jetzt eine andere Ladestation."
     },
@@ -10,7 +12,12 @@
       "cannot_connect": "Unter dieser Adresse ist keine P40 erreichbar. Adresse prüfen, und ob Home Assistant die Wallbox auf Port 8443 erreicht.",
       "invalid_auth": "Die Wallbox hat das Passwort abgelehnt."
     },
+    "flow_title": "{name}",
     "step": {
+      "certificate": {
+        "description": "Die Wallbox unter {host} zeigt ein anderes Zertifikat als bei der Einrichtung. Es wurde nichts an sie gesendet.\n\nEine Wallbox erzeugt nach dem Zurücksetzen auf Werkseinstellungen ein neues Zertifikat, möglicherweise auch nach einem Firmware-Update. Wenn beides nicht zutrifft, antwortet vielleicht ein anderes Gerät unter dieser Adresse: Schließe diesen Dialog und prüfe zuerst die Adresse.\n\nGespeichert: `{old}`\nJetzt gezeigt: `{new}`\n\nMit Absenden wird dem jetzt gezeigten Zertifikat vertraut.",
+        "title": "Neues Zertifikat von {name}"
+      },
       "migrate": {
         "description": "{name} ist in der alten Keba-Integration eingerichtet (Version 4 oder älter dieses Repositorys). Absenden, um das Gerät und seine {entities} Entitäten in diese Integration zu übernehmen und den alten Eintrag zu entfernen. Sie behalten ihre IDs, Namen, Bereiche und ihren Verlauf. Die Sensoren „RFID class“ und „Cable plugged on charging station“ werden nicht übernommen: Eine P40 hat dafür keinen Wert.\n\nUm stattdessen neu zu beginnen: diesen Dialog schließen, den alten Eintrag entfernen und die Wallbox erneut hinzufügen.",
         "title": "{name} hierher übernehmen"
@@ -32,7 +39,8 @@
         },
         "data_description": {
           "password": "Das Passwort des lokalen admin-Kontos der Wallbox."
-        }
+        },
+        "description": "Das Zertifikat, das die Wallbox jetzt zeigt, wird gemerkt. Spätere Verbindungen müssen dasselbe zeigen."
       }
     }
   },

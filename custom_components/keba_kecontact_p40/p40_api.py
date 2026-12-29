@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
+import hashlib
 import logging
 import re
 from typing import Any
@@ -11,6 +12,7 @@ from typing import Any
 import aiohttp
 
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.util.ssl import get_default_no_verify_context
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -95,13 +97,39 @@ class P40SessionInfo:
     transaction_token: str | None
 
 
+class P40CertificateError(P40AuthError):
+    """The wallbox shows another certificate than the one it was set up with."""
+
+
+async def certificate_fingerprint(host: str) -> str:
+    """SHA-256, as hex, of the certificate the host shows now. Sends nothing to it."""
+    async with asyncio.timeout(API_TIMEOUT):
+        _, writer = await asyncio.open_connection(
+            host, 8443, ssl=get_default_no_verify_context()
+        )
+    try:
+        certificate = writer.get_extra_info("ssl_object").getpeercert(binary_form=True)
+        return hashlib.sha256(certificate).hexdigest()
+    finally:
+        writer.close()
+
+
 class P40ApiClient:
     """REST API client for KEBA P40/P40 Pro charging stations."""
 
-    def __init__(self, host: str, session: aiohttp.ClientSession) -> None:
-        """Initialize the P40 API client. The session is the caller's, and stays open."""
+    def __init__(
+        self, host: str, session: aiohttp.ClientSession, fingerprint: str | None = None
+    ) -> None:
+        """Initialize the P40 API client. The session is the caller's, and stays open.
+
+        With a fingerprint, no request goes to a host that shows another certificate.
+        """
         self._host = host
         self._session = session
+        # False: the certificate is self-signed, so only the fingerprint can check it
+        self._ssl: aiohttp.Fingerprint | bool = (
+            aiohttp.Fingerprint(bytes.fromhex(fingerprint)) if fingerprint else False
+        )
         self._base_url = f"https://{host}:8443"
         self._access_token: str | None = None
         self._refresh_token: str | None = None
@@ -125,12 +153,15 @@ class P40ApiClient:
             ("/serialnumber", r'"?\d{6,}"?'),
             ("/version", r'"?\d+\.\d+\.\d+[\w.+-]*"?'),
         ):
-            async with asyncio.timeout(API_TIMEOUT):
-                async with session.get(f"{self._base_url}{path}", ssl=False) as response:
-                    if response.status == 200 and re.fullmatch(
-                        answer, (await response.text()).strip()
-                    ):
-                        return True
+            try:
+                async with asyncio.timeout(API_TIMEOUT):
+                    async with session.get(f"{self._base_url}{path}", ssl=self._ssl) as response:
+                        if response.status == 200 and re.fullmatch(
+                            answer, (await response.text()).strip()
+                        ):
+                            return True
+            except aiohttp.ServerFingerprintMismatch as err:
+                raise P40CertificateError(f"The P40 at {self._host} shows another certificate") from err
         return False
 
     async def login(self, username: str = "admin", password: str = "") -> bool:
@@ -152,7 +183,7 @@ class P40ApiClient:
                 async with session.post(
                     url,
                     json={"username": username, "password": password},
-                    ssl=False,  # P40 uses self-signed certificates
+                    ssl=self._ssl,
                 ) as response:
                     status = response.status
                     if status == 200:
@@ -210,7 +241,7 @@ class P40ApiClient:
                     async with session.post(
                         f"{self._base_url}/v2/jwt/refresh",
                         headers={"Authorization": f"Bearer {self._refresh_token}"},
-                        ssl=False,
+                        ssl=self._ssl,
                     ) as response:
                         status = response.status
                         if status == 200:
@@ -259,7 +290,7 @@ class P40ApiClient:
                 # No query values here: start-charging carries the RFID token in one
                 _LOGGER.debug("Sending %s request to %s", method, url)
                 async with session.request(
-                    method, url, json=json_data, headers=headers, ssl=False, params=params
+                    method, url, json=json_data, headers=headers, ssl=self._ssl, params=params
                 ) as response:
                     _LOGGER.debug("Response from %s: status=%s", path, response.status)
                     # 202: the vendor's API description lists it next to 200 for a wallbox read
@@ -283,6 +314,8 @@ class P40ApiClient:
                             "Request to %s failed with status %s", path, response.status
                         )
                         return None
+        except aiohttp.ServerFingerprintMismatch as err:  # while polling: asks the user
+            raise P40CertificateError(f"The P40 at {self._host} shows another certificate") from err
         # ValueError: an answer that is no JSON
         except (asyncio.TimeoutError, aiohttp.ClientError, ValueError) as err:
             # aiohttp errors quote the whole URL, and a query can carry the RFID token
@@ -301,7 +334,7 @@ class P40ApiClient:
         serial_number: str | None = None
         try:
             async with asyncio.timeout(API_TIMEOUT):
-                async with session.get(url, ssl=False) as response:
+                async with session.get(url, ssl=self._ssl) as response:
                     if response.status == 200:
                         # Plain digits, or the same as a JSON string: one form for both
                         serial_number = (await response.text()).strip().strip('"') or None
@@ -322,7 +355,7 @@ class P40ApiClient:
         version = ""
         try:
             async with asyncio.timeout(API_TIMEOUT):
-                async with session.get(f"{self._base_url}/version", ssl=False) as response:
+                async with session.get(f"{self._base_url}/version", ssl=self._ssl) as response:
                     if response.status == 200:
                         version = await response.json()  # Returns a JSON string
                     else:

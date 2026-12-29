@@ -3,6 +3,8 @@
     "abort": {
       "already_configured": "This charging station is already set up. It now uses the address and password you entered.",
       "already_in_progress": "The setup of this charging station is already in progress.",
+      "certificate_accepted": "The new certificate was saved.",
+      "invalid_discovery": "The announcement names no serial number.",
       "reauth_successful": "The new password was saved.",
       "unique_id_mismatch": "This address now belongs to a different charging station."
     },
@@ -10,7 +12,12 @@
       "cannot_connect": "Could not reach a P40 at this address. Check the address, and that Home Assistant can reach the wallbox on port 8443.",
       "invalid_auth": "The wallbox rejected the password."
     },
+    "flow_title": "{name}",
     "step": {
+      "certificate": {
+        "description": "The wallbox at {host} shows another certificate than the one it was set up with. Nothing was sent to it.\n\nA wallbox makes a new certificate after a factory reset, and may do so after a firmware update. If neither happened, another device may be answering at this address: close this dialog and check the address first.\n\nStored: `{old}`\nShown now: `{new}`\n\nSubmit to trust the certificate shown now.",
+        "title": "New certificate of {name}"
+      },
       "migrate": {
         "description": "{name} is set up in the old Keba integration (version 4 or older of this repository). Submit to move its device and its {entities} entities to this integration and to remove the old entry. They keep their IDs, names, areas and history. The sensors \"RFID class\" and \"Cable plugged on charging station\" are not moved: a P40 has no value for them.\n\nTo start from scratch instead, close this dialog, remove the old entry and add the wallbox again.",
         "title": "Move {name} here"
@@ -32,7 +39,8 @@
         },
         "data_description": {
           "password": "The password of the wallbox's local admin account."
-        }
+        },
+        "description": "The certificate the wallbox shows now is remembered, and later connections must show the same one."
       }
     }
   },

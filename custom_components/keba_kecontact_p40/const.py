@@ -7,6 +7,9 @@ DOMAIN = "keba_kecontact_p40"
 OLD_DOMAIN = "keba"
 
 CONF_RFID = "rfid"
+# SHA-256 of the certificate the wallbox showed when it was set up, as hex. Every later
+# connection must show the same one: the wallbox signs its own, so no authority vouches for it.
+CONF_FINGERPRINT = "fingerprint"
 # In the entry's data until its first setup: the ID of the old entry the user chose to move here
 CONF_TAKE_OVER = "take_over"
 

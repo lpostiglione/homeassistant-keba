@@ -17,7 +17,7 @@ What this one does that the other (as of its version 0.2.8) does not:
 - It polls every 15 seconds instead of every 5.
 - It takes over P40 setups from version 4 of this repository.
 
-What the other one has and this one lacks: network discovery, certificate pinning, diagnostics, a pause button and an availability switch.
+What the other one has and this one leaves out: a pause button, which writes a 0 A charging profile that KEBA's API description does not cover, and an availability switch. Locking the lock here stops charging.
 
 ## What you get
 
@@ -26,6 +26,7 @@ What the other one has and this one lacks: network discovery, certificate pinnin
 - A number for the maximum charging current. It **writes** the installation's "maximum available current" to the wallbox, the same setting the KEBA app changes. The wallbox keeps it until it is changed again
 - A lock to authorize and deauthorize charging: unlocking starts a charging session, locking stops it. It reads unlocked while a session is open, also when the car has stopped drawing power. If authorization is switched off on the wallbox, it only shows whether a session is open
 - Buttons to refresh, to **restart the wallbox** and, on socket models, to unlock the socket
+- A diagnostics download on the device page, without the password, the RFID tags, the address and the serial number
 
 Per-phase currents and voltages, session details and other diagnostic entities are disabled by default. Enable them on the device page.
 
@@ -37,9 +38,9 @@ The integration polls every 15 seconds, backs off when the wallbox does not answ
 
 | Wallbox | Firmware | REST API | Tried |
 | --- | --- | --- | --- |
-| KC-P40-16EU0-C6S1AM00 (P40, 16 A, fixed cable) | 5.0.3 | 2.5.1 | All sensors, the lock without an RFID tag, and writing the current limit |
+| KC-P40-16EU0-C6S1AM00 (P40, 16 A, fixed cable) | 5.0.3 | 2.5.1 | All sensors, the lock without an RFID tag, writing the current limit, and the certificate check |
 
-Not tried on a wallbox yet: the restart button, the socket unlock button (needs a socket model), starting with an RFID tag, a P40 Pro, and an installation with several wallboxes. They follow KEBA's API description. Please [open an issue](https://github.com/lpostiglione/homeassistant-keba/issues) with your model and firmware if one of them does or does not work for you.
+Not tried on a wallbox yet: the restart button, the socket unlock button (needs a socket model), starting with an RFID tag, network discovery, a P40 Pro, and an installation with several wallboxes. They follow KEBA's API description. Please [open an issue](https://github.com/lpostiglione/homeassistant-keba/issues) with your model and firmware if one of them does or does not work for you.
 
 ## Install
 
@@ -54,12 +55,13 @@ To install by hand, copy `custom_components/keba_kecontact_p40` into your `confi
 
 ## Set up
 
-1. Go to **Settings > Devices & services > Add integration** and pick **KEBA P40 Wallbox**.
-2. Enter the wallbox's IP address and the password of its local `admin` account.
+1. Go to **Settings > Devices & services**. A wallbox that announces itself on your network shows up there as discovered: choose **Add**. Otherwise choose **Add integration** and pick **KEBA P40 Wallbox**.
+2. Enter the wallbox's IP address (filled in for a discovered one) and the password of its local `admin` account.
 
 - **IP address:** your router shows it. Give the wallbox a fixed address there. Home Assistant must reach the wallbox on HTTPS port 8443.
 - **Password:** it belongs to the wallbox's own `admin` account, not to your KEBA online account.
 - **New address or password:** add the wallbox again with the new values. The existing setup is updated and keeps its entities. If the wallbox rejects the stored password, Home Assistant asks for the new one.
+- **Certificate:** the wallbox signs its own certificate, so nobody vouches for it. The integration remembers the one the wallbox shows at setup (for a setup made before version 5.3: at the first start after the update) and sends the password only to that one. If the wallbox shows another one later, for example after a factory reset, Home Assistant shows both fingerprints and asks before it trusts the new one. If you did not reset or update the wallbox, check its address first.
 - **RFID tag (optional):** open **Configure** on the integration and enter a tag ID. Unlocking the lock then starts charging with that tag. The wallbox must know the tag, otherwise unlocking fails. Empty the field to start without a tag.
 
 ## Coming from version 4 of this repository

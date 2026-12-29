@@ -20,14 +20,23 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.service_info.zeroconf import ZeroconfServiceInfo
 from homeassistant.helpers.selector import (
     TextSelector,
     TextSelectorConfig,
     TextSelectorType,
 )
 
-from .const import CONF_RFID, CONF_TAKE_OVER, DOMAIN, OLD_DOMAIN, REMOVED_ENTITIES, bare
-from .p40_api import P40ApiClient, P40AuthError
+from .const import (
+    CONF_FINGERPRINT,
+    CONF_RFID,
+    CONF_TAKE_OVER,
+    DOMAIN,
+    OLD_DOMAIN,
+    REMOVED_ENTITIES,
+    bare,
+)
+from .p40_api import P40ApiClient, P40AuthError, certificate_fingerprint
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -43,14 +52,19 @@ STEP_USER_SCHEMA = vol.Schema(
 
 
 async def validate_input(hass: HomeAssistant, data: Mapping[str, Any]) -> dict[str, str]:
-    """Log in to the wallbox and return its title and serial number.
+    """Log in to the wallbox and return its title, serial number and certificate fingerprint.
+
+    The password only goes over a connection that shows the fingerprint in `data`, or, for
+    a wallbox that has none stored yet, the one read here and returned.
 
     Raises P40AuthError when the wallbox rejects the password, CannotConnect otherwise.
     """
-    api_client = P40ApiClient(
-        data[CONF_HOST], async_get_clientsession(hass, verify_ssl=False)
-    )
+    api_client = None
     try:
+        fingerprint = data.get(CONF_FINGERPRINT) or await certificate_fingerprint(data[CONF_HOST])
+        api_client = P40ApiClient(
+            data[CONF_HOST], async_get_clientsession(hass, verify_ssl=False), fingerprint
+        )
         logged_in = await api_client.is_p40() and await api_client.login(
             password=data.get(CONF_PASSWORD, "")
         )
@@ -61,10 +75,15 @@ async def validate_input(hass: HomeAssistant, data: Mapping[str, Any]) -> dict[s
         _LOGGER.warning("Could not reach a P40 at %s: %r", data[CONF_HOST], exc)
         raise CannotConnect from exc
     finally:
-        await api_client.close()
+        if api_client:
+            await api_client.close()
     if not device_info:
         raise CannotConnect
-    return {"title": device_info.model, "unique_id": device_info.device_id}
+    return {
+        "title": device_info.model,
+        "unique_id": device_info.device_id,
+        CONF_FINGERPRINT: fingerprint,
+    }
 
 
 class KebaP40ConfigFlow(ConfigFlow, domain=DOMAIN):
@@ -75,6 +94,8 @@ class KebaP40ConfigFlow(ConfigFlow, domain=DOMAIN):
     _data: dict[str, Any]  # the host and password the user entered, once they were checked
     _title = ""
     _old_entry_id = ""  # the old entry the migrate form named
+    _host: str | None = None  # the address a wallbox announced itself at
+    _fingerprint = ""  # the certificate the certificate form asks about
 
     async def _validate(
         self, data: Mapping[str, Any], errors: dict[str, str]
@@ -113,6 +134,8 @@ class KebaP40ConfigFlow(ConfigFlow, domain=DOMAIN):
         """Handle the initial step."""
         errors: dict[str, str] = {}
         if user_input is not None and (info := await self._validate(user_input, errors)):
+            # Typed in by the user: the certificate this address shows now is the one to expect
+            user_input = {**user_input, CONF_FINGERPRINT: info[CONF_FINGERPRINT]}
             if existing := self._entry_of(info["unique_id"]):
                 # Adding a wallbox again is how it gets a new address. It is set up again
                 # whatever its state, which also answers an open question for the password.
@@ -126,8 +149,30 @@ class KebaP40ConfigFlow(ConfigFlow, domain=DOMAIN):
             return await self.async_step_migrate()
 
         return self.async_show_form(
-            step_id="user", data_schema=STEP_USER_SCHEMA, errors=errors
+            step_id="user",
+            data_schema=self.add_suggested_values_to_schema(
+                STEP_USER_SCHEMA, {CONF_HOST: self._host} if self._host else None
+            ),
+            errors=errors,
         )
+
+    async def async_step_zeroconf(
+        self, discovery_info: ZeroconfServiceInfo
+    ) -> ConfigFlowResult:
+        """Offer a wallbox that announced itself on the network.
+
+        Only its address comes from the announcement, which anyone on the network can send:
+        the user still enters the password, and an entry that exists is left as it is.
+        """
+        serial = bare(str(discovery_info.properties.get("serialnumber", "")))
+        if not serial.isdigit():
+            return self.async_abort(reason="invalid_discovery")
+        if self._entry_of(serial):
+            return self.async_abort(reason="already_configured")
+        await self.async_set_unique_id(serial)  # one offer for each wallbox
+        self._host = discovery_info.host
+        self.context["title_placeholders"] = {"name": f"P40 {serial} ({self._host})"}
+        return await self.async_step_user()
 
     async def async_step_migrate(
         self, user_input: dict[str, Any] | None = None
@@ -167,8 +212,40 @@ class KebaP40ConfigFlow(ConfigFlow, domain=DOMAIN):
     async def async_step_reauth(
         self, entry_data: Mapping[str, Any]
     ) -> ConfigFlowResult:
-        """Handle a password the wallbox rejected."""
+        """Handle a password the wallbox rejected, or a certificate that is not the stored one."""
+        entry = self._get_reauth_entry()
+        try:
+            self._fingerprint = await certificate_fingerprint(entry.data[CONF_HOST])
+        except (OSError, TimeoutError):
+            return await self.async_step_reauth_confirm()  # which checks it when it connects
+        if entry.data.get(CONF_FINGERPRINT) not in (None, self._fingerprint):
+            return await self.async_step_certificate()
         return await self.async_step_reauth_confirm()
+
+    async def async_step_certificate(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Ask before another certificate than the stored one is trusted.
+
+        Nothing was sent over the connection that showed it. Submitting stores the one this
+        form names, so a third one would be asked about again.
+        """
+        entry = self._get_reauth_entry()
+        if user_input is not None:
+            return self.async_update_reload_and_abort(
+                entry,
+                data_updates={CONF_FINGERPRINT: self._fingerprint},
+                reason="certificate_accepted",
+            )
+        return self.async_show_form(
+            step_id="certificate",
+            description_placeholders={
+                "name": entry.title,
+                "host": entry.data[CONF_HOST],
+                "old": entry.data[CONF_FINGERPRINT],
+                "new": self._fingerprint,
+            },
+        )
 
     async def async_step_reauth_confirm(
         self, user_input: dict[str, Any] | None = None

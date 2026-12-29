@@ -4,11 +4,12 @@
   "categories": ["energy.ev_charging"],
   "codeowners": ["@lpostiglione"],
   "config_flow": true,
+  "connectivity": ["network"],
   "documentation": "https://github.com/lpostiglione/homeassistant-keba",
   "integration_type": "device",
   "iot_class": "local_polling",
   "issue_tracker": "https://github.com/lpostiglione/homeassistant-keba/issues",
   "requirements": [],
-  "version": "5.4.0",
+  "version": "5.4.1",
   "zeroconf": ["_rest-P40-keba-wallbox._tcp.local."]
 }

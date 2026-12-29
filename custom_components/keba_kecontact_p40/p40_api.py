@@ -4,18 +4,23 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
-from datetime import datetime
 import logging
 import re
 from typing import Any
 
 import aiohttp
 
+from homeassistant.exceptions import HomeAssistantError
+
 _LOGGER = logging.getLogger(__name__)
 
 # API timeout in seconds. The wallbox's own CPM timeout is 60 s and the official app waits 120 s;
 # aborting early just makes the single-worker REST server do the work twice.
 API_TIMEOUT = 30
+
+
+class P40AuthError(HomeAssistantError):
+    """The wallbox rejected the password."""
 
 
 @dataclass
@@ -33,12 +38,13 @@ class P40DeviceInfo:
 class P40MeterInfo:
     """Meter information from P40 charging station."""
 
-    meter_value: int  # mWh
-    total_active_power: int  # mW
-    total_power_factor: int  # cos phi * 10^3
-    phases_supported: int
-    current_offered: int  # mA
-    temperature: int  # hundredths of degree Celsius
+    # None: the wallbox left the reading out
+    meter_value: int | None  # mWh
+    total_active_power: int | None  # mW
+    total_power_factor: int | None  # cos phi * 10^3
+    phases_supported: int | None
+    current_offered: int | None  # mA
+    temperature: int | None  # hundredths of degree Celsius
     lines: list[dict[str, Any]]
 
 
@@ -49,37 +55,37 @@ class P40WallboxState:
     number: int
     serial_number: str
     state: str
-    vehicle_plugged: bool
-    authorization_enabled: bool
-    session_active: bool
+    # The flags are optional in the wallbox's API: None when it leaves one out
+    vehicle_plugged: bool | None
+    authorization_enabled: bool | None
+    session_active: bool | None
     meter: P40MeterInfo | None
     max_phases: int
-    max_current: int  # mA
-    phase_used: str
+    max_current: int | None  # mA
+    phase_used: str | None
     ip_address: str
-    model: str
+    model: str | None
     firmware_version: str | None
     error_code: str | None
     alias: str | None
-    # Optional fields that may or may not be present in API response
-    x2active: bool = False
-    x11active: bool = False
-    x12active: bool = False
-    permanently_locked: bool = False
+    x2active: bool | None = None
+    x11active: bool | None = None
+    x12active: bool | None = None
+    permanently_locked: bool | None = None
 
 
 @dataclass
 class P40SessionInfo:
     """Session information from P40 charging station."""
 
-    id: int  # sessionSequenceId
+    id: int | None  # sessionSequenceId
     wallbox_number: int
     wallbox_serial_number: str
     wallbox_alias: str | None
     status: str
-    starting_meter_value: int  # mWh
+    starting_meter_value: int | None  # mWh
     start_date: int  # unix timestamp
-    energy_consumed: int  # mWh
+    energy_consumed: int | None  # mWh
     energy_consumed_in_kwh: float | None  # kWh
     duration: int | None  # milliseconds
     token_id: str | None  # RFID token
@@ -92,32 +98,21 @@ class P40SessionInfo:
 class P40ApiClient:
     """REST API client for KEBA P40/P40 Pro charging stations."""
 
-    def __init__(self, host: str, session: aiohttp.ClientSession | None = None) -> None:
-        """Initialize the P40 API client."""
+    def __init__(self, host: str, session: aiohttp.ClientSession) -> None:
+        """Initialize the P40 API client. The session is the caller's, and stays open."""
         self._host = host
         self._session = session
-        self._own_session = session is None
         self._base_url = f"https://{host}:8443"
         self._access_token: str | None = None
         self._refresh_token: str | None = None
-        self._callbacks: list = []
         # Store credentials for re-authentication
         self._username: str | None = None
         self._password: str | None = None
         self._refresh_lock = asyncio.Lock()
 
-    async def _ensure_session(self) -> aiohttp.ClientSession:
-        """Ensure we have an aiohttp session."""
-        if self._session is None:
-            self._session = aiohttp.ClientSession()
-        return self._session
-
     async def close(self) -> None:
-        """Log out (revoke our tokens on the wallbox) and close the API client."""
+        """Log out (revoke our tokens on the wallbox)."""
         await self.logout()
-        if self._own_session and self._session:
-            await self._session.close()
-            self._session = None
 
     async def is_p40(self) -> bool:
         """Whether the host answers like a P40. Asked before any password is sent to it.
@@ -125,7 +120,7 @@ class P40ApiClient:
         True if it reports a serial number or a REST API version without a login, as a
         P40 does. Firmware 2.4.0 can answer /serialnumber with HTTP 500, hence both.
         """
-        session = await self._ensure_session()
+        session = self._session
         for path, answer in (
             ("/serialnumber", r'"?\d{6,}"?'),
             ("/version", r'"?\d+\.\d+\.\d+[\w.+-]*"?'),
@@ -139,37 +134,46 @@ class P40ApiClient:
         return False
 
     async def login(self, username: str = "admin", password: str = "") -> bool:
-        """Login to the P40 charging station."""
-        _LOGGER.info("Attempting login to P40 at %s with username=%s", self._base_url, username)
+        """Log in to the wallbox.
+
+        False when it cannot be reached or answers with an error (tried again later).
+        Raises P40AuthError when it rejects the password.
+        """
+        _LOGGER.debug("Logging in to the P40 at %s", self._host)
         # Store credentials for token refresh/re-authentication
         self._username = username
         self._password = password
 
-        session = await self._ensure_session()
+        session = self._session
         url = f"{self._base_url}/v2/jwt/login"
 
         try:
             async with asyncio.timeout(API_TIMEOUT):
-                _LOGGER.info("Sending login request to %s", url)
                 async with session.post(
                     url,
                     json={"username": username, "password": password},
                     ssl=False,  # P40 uses self-signed certificates
                 ) as response:
-                    _LOGGER.info("Login response status: %s", response.status)
-                    if response.status == 200:
+                    status = response.status
+                    if status == 200:
                         data = await response.json()
-                        self._access_token = data.get("accessToken")
-                        self._refresh_token = data.get("refreshToken")
-                        _LOGGER.info("Login successful, access_token present: %s", bool(self._access_token))
-                        return True
-                    else:
-                        response_text = await response.text()
-                        _LOGGER.error("Login failed with status %s, response: %s", response.status, response_text)
-                        return False
-        except (asyncio.TimeoutError, aiohttp.ClientError) as err:
-            _LOGGER.error("Error during login: %s (type: %s)", err, type(err).__name__, exc_info=True)
+                        tokens = data if isinstance(data, dict) else {}
+                        # A 200 without a token is no login. The token in use stays: without
+                        # one no request is sent, and so none would ever log in again.
+                        if tokens.get("accessToken"):
+                            self._access_token = tokens["accessToken"]
+                            self._refresh_token = tokens.get("refreshToken")
+                            return True
+        except (asyncio.TimeoutError, aiohttp.ClientError, ValueError) as err:
+            # Only its type: an answer that cannot be decoded carries the tokens in the error
+            _LOGGER.warning("Login to the P40 at %s failed: %s", self._host, type(err).__name__)
             return False
+        # 401 is the wallbox's documented answer to a wrong password. Anything else (the nginx
+        # rate limit 503, a 5xx) can pass by itself.
+        if status == 401:
+            raise P40AuthError(f"The P40 at {self._host} rejected the password")
+        _LOGGER.warning("Login to the P40 at %s failed with status %s", self._host, status)
+        return False
 
     async def logout(self) -> None:
         """Revoke our access + refresh token on the wallbox, like the official app does."""
@@ -178,8 +182,8 @@ class P40ApiClient:
         try:
             async with asyncio.timeout(10):
                 await self._request("POST", "/v2/jwt/logout", {"refreshToken": self._refresh_token})
-        except asyncio.TimeoutError:
-            _LOGGER.debug("Logout from P40 at %s timed out", self._host)
+        except (asyncio.TimeoutError, P40AuthError) as err:
+            _LOGGER.debug("Logout from P40 at %s failed: %r", self._host, err)
         self._access_token = self._refresh_token = None
 
     async def _relogin(self) -> bool:
@@ -200,7 +204,7 @@ class P40ApiClient:
                 return True  # another request refreshed while we waited
             if not self._refresh_token:
                 return await self._relogin()
-            session = await self._ensure_session()
+            session = self._session
             try:
                 async with asyncio.timeout(API_TIMEOUT):
                     async with session.post(
@@ -210,16 +214,18 @@ class P40ApiClient:
                     ) as response:
                         status = response.status
                         if status == 200:
-                            self._access_token = (await response.json()).get("accessToken")
-                            return bool(self._access_token)
-                        text = await response.text()
-            except (asyncio.TimeoutError, aiohttp.ClientError) as err:
+                            data = await response.json()
+                            token = data.get("accessToken") if isinstance(data, dict) else None
+                            if token:  # else the old one stays, see login()
+                                self._access_token = token
+                            return bool(token)
+            except (asyncio.TimeoutError, aiohttp.ClientError, ValueError) as err:
                 _LOGGER.warning("Token refresh failed (%s), retrying on next poll", err)
                 return False
             if status in (401, 422):
-                _LOGGER.info("Refresh token rejected (%s), logging in again", status)
+                _LOGGER.debug("Refresh token rejected (%s), logging in again", status)
                 return await self._relogin()
-            _LOGGER.warning("Token refresh returned %s, retrying on next poll: %s", status, text)
+            _LOGGER.warning("Token refresh returned %s, retrying on next poll", status)
             return False
 
     async def _request(
@@ -239,11 +245,11 @@ class P40ApiClient:
                      method, path, json_data is not None, params is not None)
 
         if not self._access_token:
-            _LOGGER.error("Not authenticated. Please login first.")
+            _LOGGER.debug("Not logged in, no request to %s", path)
             return None
 
         _LOGGER.debug("Access token present, making request to %s", path)
-        session = await self._ensure_session()
+        session = self._session
         url = f"{self._base_url}{path}"
         token = self._access_token
         headers = {"Authorization": f"Bearer {token}"}
@@ -263,25 +269,24 @@ class P40ApiClient:
                     elif response.status == 401 and _retry_on_401:
                         # Token expired, try to refresh
                         # Normal: the access token lives 15 minutes.
-                        response_text = await response.text()
-                        _LOGGER.debug("Request to %s got 401: %s. Refreshing token", path, response_text)
+                        _LOGGER.debug("Request to %s got 401, refreshing the token", path)
                         if await self._refresh_access_token(token):
-                            _LOGGER.info("Token refreshed successfully, retrying request to %s", path)
                             # Retry the request with the new token (but don't retry again on 401)
                             return await self._request(method, path, json_data, params, _retry_on_401=False)
                         else:
-                            _LOGGER.error("Token refresh failed, cannot complete request to %s", path)
+                            _LOGGER.debug("Token refresh failed, no answer for %s", path)
                             return None
                     else:
-                        response_text = await response.text()
-                        _LOGGER.error(
-                            "Request to %s failed with status %s, response: %s",
-                            path, response.status, response_text
+                        # Debug, like the errors below: the coordinator reports a failed poll
+                        # once, and a failed command raises. The answer itself is not logged.
+                        _LOGGER.debug(
+                            "Request to %s failed with status %s", path, response.status
                         )
                         return None
-        except (asyncio.TimeoutError, aiohttp.ClientError) as err:
+        # ValueError: an answer that is no JSON
+        except (asyncio.TimeoutError, aiohttp.ClientError, ValueError) as err:
             # aiohttp errors quote the whole URL, and a query can carry the RFID token
-            _LOGGER.error("Error during request to %s: %s (type: %s)",
+            _LOGGER.debug("Error during request to %s: %s (type: %s)",
                          path, "details withheld" if params else err, type(err).__name__)
             return None
 
@@ -290,7 +295,7 @@ class P40ApiClient:
         # Get serial number - Note: /serialnumber returns plain text, not JSON
         # In firmware 2.4.0 (PKG-1.4.0) this endpoint may return HTTP 500;
         # in that case we fall back to the wallbox serial number from /v2/wallboxes.
-        session = await self._ensure_session()
+        session = self._session
         url = f"{self._base_url}/serialnumber"
 
         serial_number: str | None = None
@@ -298,9 +303,10 @@ class P40ApiClient:
             async with asyncio.timeout(API_TIMEOUT):
                 async with session.get(url, ssl=False) as response:
                     if response.status == 200:
-                        serial_number = (await response.text()).strip()
+                        # Plain digits, or the same as a JSON string: one form for both
+                        serial_number = (await response.text()).strip().strip('"') or None
                     else:
-                        _LOGGER.warning(
+                        _LOGGER.debug(
                             "Request to /serialnumber failed with status %s, "
                             "falling back to wallbox serial number",
                             response.status,
@@ -323,35 +329,35 @@ class P40ApiClient:
                         _LOGGER.warning(
                             "Request to /version failed with status %s", response.status
                         )
-        except (asyncio.TimeoutError, aiohttp.ClientError) as err:
+        except (asyncio.TimeoutError, aiohttp.ClientError, ValueError) as err:
             _LOGGER.warning("Error during request to /version: %s", err)
 
-        # Get wallbox info to get model and (optionally) the serial number fallback
-        wallboxes_response = await self._request("GET", "/v2/wallboxes")
-        wallboxes: list = []
-        if isinstance(wallboxes_response, dict):
-            wallboxes = wallboxes_response.get("wallboxes", []) or []
-        elif isinstance(wallboxes_response, list):
-            wallboxes = wallboxes_response
-
-        model = ""
-        if wallboxes:
-            model = wallboxes[0].get("model", "")
-            if not serial_number:
-                serial_number = wallboxes[0].get("serialNumber") or None
-
-        if not serial_number:
-            _LOGGER.error(
-                "Unable to determine device serial number from /serialnumber or /v2/wallboxes"
-            )
+        # The host's wallbox, from a request that needs the login: its model, and its serial
+        # number where /serialnumber gave none. Without it this is no usable connection.
+        own = self._own_wallbox(await self._request("GET", "/v2/wallboxes"), serial_number)
+        serial_number = serial_number or (own or {}).get("serialNumber")
+        if not own or not serial_number:
+            _LOGGER.warning("The P40 at %s does not list its own wallbox", self._host)
             return None
 
         return P40DeviceInfo(
-            device_id=serial_number,
-            model=model or "KEBA P40",
+            device_id=str(serial_number),
+            model=own.get("model") or "KEBA P40",
             sw_version=version,
             webconfigurl=f"https://{self._host}:8443",
         )
+
+    @staticmethod
+    def _own_wallbox(response: Any, serial_number: str | None) -> dict | None:
+        """The host's wallbox in its answer to /v2/wallboxes: the one with its serial number,
+        or the only one while that number is unknown. Never a guess: commands go to it."""
+        # A dict with the list under 'wallboxes', or the list itself
+        wallboxes = response.get("wallboxes") if isinstance(response, dict) else response
+        if not wallboxes or not isinstance(wallboxes, list):
+            return None
+        if not serial_number:  # not known from elsewhere: only a lone wallbox can be it
+            return wallboxes[0] if len(wallboxes) == 1 else None
+        return next((w for w in wallboxes if str(w.get("serialNumber")) == serial_number), None)
 
     async def get_wallbox(
         self, serial_number: str | None = None, prefer: str | None = None
@@ -359,34 +365,17 @@ class P40ApiClient:
         """Get a wallbox by serial number, or the host's own one.
 
         A host can list several wallboxes; `prefer` names the serial number to pick from
-        that list. Without a match it is the first one.
+        that list. Without a match it is none of them: commands must not go to a guess.
         """
-        _LOGGER.debug("get_wallbox called with serial_number=%s", serial_number)
         if serial_number:
-            _LOGGER.debug("Getting specific wallbox: %s", serial_number)
-            result = await self._request("GET", f"/v2/wallboxes/{serial_number}")
-            _LOGGER.debug("Specific wallbox response: %s", result)
-            return result
-        else:
-            # Get first wallbox
-            _LOGGER.debug("Getting all wallboxes from /v2/wallboxes")
-            response = await self._request("GET", "/v2/wallboxes")
-            _LOGGER.debug("Wallboxes response: %s (type: %s)", response, type(response).__name__)
+            return await self._request("GET", f"/v2/wallboxes/{serial_number}")
 
-            # A dict with the list under 'wallboxes', or the list itself
-            wallboxes = response.get("wallboxes") if isinstance(response, dict) else response
-            if wallboxes and isinstance(wallboxes, list):
-                return next(
-                    (w for w in wallboxes if w.get("serialNumber") == prefer), wallboxes[0]
-                )
-
-            _LOGGER.warning("No wallboxes found in response, response=%s", response)
-            return None
+        return self._own_wallbox(await self._request("GET", "/v2/wallboxes"), prefer)
 
     async def get_wallbox_state(self, serial_number: str) -> P40WallboxState | None:
         """Get current wallbox state."""
         data = await self.get_wallbox(serial_number)
-        if not data:
+        if not data or "state" not in data:  # not an answer to show as a state
             return None
 
         # Parse meter info
@@ -407,24 +396,23 @@ class P40ApiClient:
         return P40WallboxState(
             number=data.get("number", 1),
             serial_number=data.get("serialNumber", serial_number),
-            state=data.get("state", "UNKNOWN"),
-            vehicle_plugged=data.get("vehiclePlugged", False),
-            authorization_enabled=data.get("authorizationEnabled", False),
-            session_active=data.get("sessionActive", False),
+            state=data["state"],
+            vehicle_plugged=data.get("vehiclePlugged"),
+            authorization_enabled=data.get("authorizationEnabled"),
+            session_active=data.get("sessionActive"),
             meter=meter,
             max_phases=data.get("maxPhases", 3),
             max_current=data.get("maxCurrent"),
-            phase_used=data.get("phaseUsed", ""),
+            phase_used=data.get("phaseUsed"),
             ip_address=data.get("ipAddress", ""),
-            model=data.get("model", ""),
+            model=data.get("model"),
             firmware_version=data.get("firmwareVersion"),
             error_code=data.get("errorCode"),
             alias=data.get("alias"),
-            # Optional fields
-            x2active=data.get("x2active", False),
-            x11active=data.get("x11active", False),
-            x12active=data.get("x12active", False),
-            permanently_locked=data.get("permanentlyLocked", False),
+            x2active=data.get("x2active"),
+            x11active=data.get("x11active"),
+            x12active=data.get("x12active"),
+            permanently_locked=data.get("permanentlyLocked"),
         )
 
     @staticmethod
@@ -488,14 +476,14 @@ class P40ApiClient:
     def _parse_session(self, data: dict) -> P40SessionInfo:
         """Parse session data from API response."""
         return P40SessionInfo(
-            id=data.get("id", 0),
+            id=data.get("id"),
             wallbox_number=data.get("wallboxNumber", 0),
             wallbox_serial_number=data.get("wallboxSerialNumber", ""),
             wallbox_alias=data.get("wallboxAlias"),
             status=data.get("status", ""),
-            starting_meter_value=data.get("startingMeterValue", 0),
+            starting_meter_value=data.get("startingMeterValue"),
             start_date=data.get("startDate", 0),
-            energy_consumed=data.get("energyConsumed", 0),
+            energy_consumed=data.get("energyConsumed"),
             energy_consumed_in_kwh=data.get("energyConsumedInKwh"),
             duration=data.get("duration"),
             token_id=data.get("tokenId"),
@@ -541,15 +529,6 @@ class P40ApiClient:
             return []
 
         return [self._parse_session(session) for session in sessions_list]
-
-    def add_callback(self, callback) -> None:
-        """Add a callback for state updates."""
-        self._callbacks.append(callback)
-
-    def remove_callback(self, callback) -> None:
-        """Remove a callback."""
-        if callback in self._callbacks:
-            self._callbacks.remove(callback)
 
     async def reboot(self) -> bool:
         """Reboot the whole wallbox system (POST /v2/systems/reboot)."""

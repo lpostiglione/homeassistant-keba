@@ -2,41 +2,63 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+import logging
 from typing import Any
 
 import voluptuous as vol
 
 from homeassistant.config_entries import (
+    SOURCE_REAUTH,
     ConfigEntry,
     ConfigFlow,
     ConfigFlowResult,
-    OptionsFlow,
+    OptionsFlowWithReload,
 )
 from homeassistant.const import CONF_HOST, CONF_PASSWORD
-from homeassistant.core import callback
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
-import homeassistant.helpers.config_validation as cv
+from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.selector import (
+    TextSelector,
+    TextSelectorConfig,
+    TextSelectorType,
+)
 
-from .const import CONF_RFID, DOMAIN, OLD_DOMAIN
-from .p40_api import P40ApiClient
+from .const import CONF_RFID, CONF_TAKE_OVER, DOMAIN, OLD_DOMAIN, REMOVED_ENTITIES, bare
+from .p40_api import P40ApiClient, P40AuthError
+
+_LOGGER = logging.getLogger(__name__)
+
+# Masked in the forms: the admin password, and the RFID tag, which authorizes charging
+SECRET = TextSelector(TextSelectorConfig(type=TextSelectorType.PASSWORD))
 
 STEP_USER_SCHEMA = vol.Schema(
     {
         vol.Required(CONF_HOST): str,
-        vol.Optional(CONF_PASSWORD, default=""): str,
+        vol.Optional(CONF_PASSWORD, default=""): SECRET,
     }
 )
 
 
-async def validate_input(data: dict[str, Any]) -> dict[str, str]:
-    """Log in to the wallbox and return its title and serial number."""
-    api_client = P40ApiClient(data[CONF_HOST])
+async def validate_input(hass: HomeAssistant, data: Mapping[str, Any]) -> dict[str, str]:
+    """Log in to the wallbox and return its title and serial number.
+
+    Raises P40AuthError when the wallbox rejects the password, CannotConnect otherwise.
+    """
+    api_client = P40ApiClient(
+        data[CONF_HOST], async_get_clientsession(hass, verify_ssl=False)
+    )
     try:
         logged_in = await api_client.is_p40() and await api_client.login(
             password=data.get(CONF_PASSWORD, "")
         )
         device_info = await api_client.get_device_info() if logged_in else None
+    except P40AuthError:
+        raise
     except Exception as exc:
+        _LOGGER.warning("Could not reach a P40 at %s: %r", data[CONF_HOST], exc)
         raise CannotConnect from exc
     finally:
         await api_client.close()
@@ -50,17 +72,36 @@ class KebaP40ConfigFlow(ConfigFlow, domain=DOMAIN):
 
     VERSION = 1
 
+    _data: dict[str, Any]  # the host and password the user entered, once they were checked
+    _title = ""
     _old_entry_id = ""  # the old entry the migrate form named
 
+    async def _validate(
+        self, data: Mapping[str, Any], errors: dict[str, str]
+    ) -> dict[str, str] | None:
+        """Check host and password. None when they fail, with the reason in `errors`."""
+        try:
+            return await validate_input(self.hass, data)
+        except P40AuthError:
+            errors["base"] = "invalid_auth"
+        except CannotConnect:
+            errors["base"] = "cannot_connect"
+        return None
+
+    def _entry_of(self, serial: str) -> ConfigEntry | None:
+        """Return the entry already set up for this wallbox."""
+        return next(
+            (e for e in self._async_current_entries() if bare(e.unique_id) == serial), None
+        )
+
     def _old_entry(self) -> ConfigEntry | None:
-        """Return a P40 entry of the old combined `keba` integration not yet moved here."""
-        configured = {entry.unique_id for entry in self._async_current_entries()}
+        """Return the entry that version 4 or older of this integration made for this wallbox."""
         return next(
             (
                 entry
                 for entry in self.hass.config_entries.async_entries(OLD_DOMAIN)
                 if entry.data.get("device_type") == "p40"
-                and entry.unique_id not in configured
+                and bare(entry.unique_id) == bare(self.unique_id)
                 and not entry.disabled_by  # a disabled entry stays as its owner left it
             ),
             None,
@@ -70,20 +111,19 @@ class KebaP40ConfigFlow(ConfigFlow, domain=DOMAIN):
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
         """Handle the initial step."""
-        if user_input is None and (old := self._old_entry()):
-            self._old_entry_id = old.entry_id
-            return await self.async_step_migrate()
-
         errors: dict[str, str] = {}
-        if user_input is not None:
-            try:
-                info = await validate_input(user_input)
-            except CannotConnect:
-                errors["base"] = "cannot_connect"
-            else:
-                await self.async_set_unique_id(info["unique_id"])
-                self._abort_if_unique_id_configured()
-                return self.async_create_entry(title=info["title"], data=user_input)
+        if user_input is not None and (info := await self._validate(user_input, errors)):
+            if existing := self._entry_of(info["unique_id"]):
+                # Adding a wallbox again is how it gets a new address. It is set up again
+                # whatever its state, which also answers an open question for the password.
+                for flow in existing.async_get_active_flows(self.hass, {SOURCE_REAUTH}):
+                    self.hass.config_entries.flow.async_abort(flow["flow_id"])
+                return self.async_update_reload_and_abort(
+                    existing, data_updates=user_input, reason="already_configured"
+                )
+            await self.async_set_unique_id(info["unique_id"])
+            self._data, self._title = user_input, info["title"]
+            return await self.async_step_migrate()
 
         return self.async_show_form(
             step_id="user", data_schema=STEP_USER_SCHEMA, errors=errors
@@ -92,45 +132,62 @@ class KebaP40ConfigFlow(ConfigFlow, domain=DOMAIN):
     async def async_step_migrate(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
-        """Offer to move a wallbox over from the old combined `keba` integration.
+        """Ask before this wallbox is moved over from the old `keba` domain.
 
-        Reuses its host and password; setting up the new entry then takes over its
-        device and entities.
+        Nothing the old entry stored (address, password, RFID tag) is read. Setting up the
+        new entry moves the old one's device and entities, and removes it.
         """
-        # The entry the form named, never another one that became eligible meanwhile.
-        old = self.hass.config_entries.async_get_entry(self._old_entry_id)
-        if old is None or old.disabled_by:
-            return await self.async_step_user()
         if user_input is None:
+            old = self._old_entry()
+            self._old_entry_id = old.entry_id if old else ""
+        else:
+            # The entry the form named, never one that took its place meanwhile
+            old = self.hass.config_entries.async_get_entry(self._old_entry_id)
+        if old is None or old.disabled_by:
+            return self.async_create_entry(title=self._title, data=self._data)
+        if user_input is None:
+            dropped = tuple(f"-{key}" for _, key in REMOVED_ENTITIES)
+            kept = [
+                entity
+                for entity in er.async_entries_for_config_entry(
+                    er.async_get(self.hass), old.entry_id
+                )
+                if not entity.unique_id.endswith(dropped)
+            ]
             return self.async_show_form(
                 step_id="migrate",
-                description_placeholders={
-                    "name": old.title,
-                    "host": old.data[CONF_HOST],
-                },
+                description_placeholders={"name": old.title, "entities": str(len(kept))},
             )
-
-        await self.async_set_unique_id(old.unique_id)
-        self._abort_if_unique_id_configured()
-        data = {
-            CONF_HOST: old.data[CONF_HOST],
-            CONF_PASSWORD: old.data.get(CONF_PASSWORD, ""),
-        }
-        try:
-            if (await validate_input(data))["unique_id"] != old.unique_id:
-                raise CannotConnect
-        except CannotConnect:
-            # The stored host or password no longer reach this wallbox: ask for them.
-            # Setting up the entry made from the answer takes the old one over all the same.
-            return self.async_show_form(
-                step_id="user",
-                data_schema=STEP_USER_SCHEMA,
-                errors={"base": "cannot_connect"},
-            )
+        # Its serial number as the old entry wrote it: the entities' IDs are made from it
+        await self.async_set_unique_id(old.unique_id, raise_on_progress=False)
         return self.async_create_entry(
-            title=old.title,
-            data=data,
-            options={k: v for k, v in old.options.items() if k == CONF_RFID},
+            title=old.title, data={**self._data, CONF_TAKE_OVER: old.entry_id}
+        )
+
+    async def async_step_reauth(
+        self, entry_data: Mapping[str, Any]
+    ) -> ConfigFlowResult:
+        """Handle a password the wallbox rejected."""
+        return await self.async_step_reauth_confirm()
+
+    async def async_step_reauth_confirm(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Ask for the wallbox's current password."""
+        entry = self._get_reauth_entry()
+        errors: dict[str, str] = {}
+        if user_input is not None and (
+            info := await self._validate({**entry.data, **user_input}, errors)
+        ):
+            if info["unique_id"] != bare(entry.unique_id):
+                return self.async_abort(reason="unique_id_mismatch")
+            return self.async_update_reload_and_abort(entry, data_updates=user_input)
+
+        return self.async_show_form(
+            step_id="reauth_confirm",
+            data_schema=vol.Schema({vol.Required(CONF_PASSWORD): SECRET}),
+            description_placeholders={"name": entry.title, "host": entry.data[CONF_HOST]},
+            errors=errors,
         )
 
     @staticmethod
@@ -140,7 +197,7 @@ class KebaP40ConfigFlow(ConfigFlow, domain=DOMAIN):
         return KebaP40OptionsFlow()
 
 
-class KebaP40OptionsFlow(OptionsFlow):
+class KebaP40OptionsFlow(OptionsFlowWithReload):
     """Handle the options of a KEBA P40 charging station."""
 
     async def async_step_init(
@@ -153,10 +210,13 @@ class KebaP40OptionsFlow(OptionsFlow):
             step_id="init",
             data_schema=vol.Schema(
                 {
+                    # A suggested value, not a default: emptying the field removes the tag
                     vol.Optional(
                         CONF_RFID,
-                        default=self.config_entry.options.get(CONF_RFID, ""),
-                    ): cv.string,
+                        description={
+                            "suggested_value": self.config_entry.options.get(CONF_RFID)
+                        },
+                    ): SECRET,
                 }
             ),
         )

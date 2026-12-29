@@ -1,15 +1,29 @@
 {
   "config": {
     "abort": {
-      "already_configured": "Ladestation bereits konfiguriert."
+      "already_configured": "Diese Ladestation ist bereits eingerichtet. Sie verwendet jetzt die eingegebene Adresse und das eingegebene Passwort.",
+      "already_in_progress": "Die Einrichtung dieser Ladestation läuft bereits.",
+      "reauth_successful": "Das neue Passwort wurde gespeichert.",
+      "unique_id_mismatch": "Unter dieser Adresse antwortet jetzt eine andere Ladestation."
     },
     "error": {
-      "cannot_connect": "Verbindung zur Ladestation nicht möglich. Adresse und Passwort prüfen."
+      "cannot_connect": "Unter dieser Adresse ist keine P40 erreichbar. Adresse prüfen, und ob Home Assistant die Wallbox auf Port 8443 erreicht.",
+      "invalid_auth": "Die Wallbox hat das Passwort abgelehnt."
     },
     "step": {
       "migrate": {
-        "description": "{name} unter {host} ist in der alten Keba-Integration eingerichtet. Absenden, um sie in diese Integration zu übernehmen. Die Entitäten behalten ihre IDs, Einstellungen und ihren Verlauf.",
+        "description": "{name} ist in der alten Keba-Integration eingerichtet (Version 4 oder älter dieses Repositorys). Absenden, um das Gerät und seine {entities} Entitäten in diese Integration zu übernehmen und den alten Eintrag zu entfernen. Sie behalten ihre IDs, Namen, Bereiche und ihren Verlauf. Die Sensoren „RFID class“ und „Cable plugged on charging station“ werden nicht übernommen: Eine P40 hat dafür keinen Wert.\n\nUm stattdessen neu zu beginnen: diesen Dialog schließen, den alten Eintrag entfernen und die Wallbox erneut hinzufügen.",
         "title": "{name} hierher übernehmen"
+      },
+      "reauth_confirm": {
+        "data": {
+          "password": "Passwort"
+        },
+        "data_description": {
+          "password": "Das Passwort des lokalen admin-Kontos der Wallbox."
+        },
+        "description": "Die Wallbox unter {host} hat das gespeicherte Passwort abgelehnt. Bitte das aktuelle eingeben.",
+        "title": "Passwort von {name}"
       },
       "user": {
         "data": {
@@ -26,7 +40,10 @@
     "step": {
       "init": {
         "data": {
-          "rfid": "RFID-Tag für die Standard-Authentifizierung (optional)"
+          "rfid": "RFID-Tag (optional)"
+        },
+        "data_description": {
+          "rfid": "Wird beim Entsperren des Schlosses gesendet, um das Laden mit diesem Tag zu starten. Die Wallbox muss den Tag kennen. Leer lassen, um ohne Tag zu starten."
         }
       }
     }

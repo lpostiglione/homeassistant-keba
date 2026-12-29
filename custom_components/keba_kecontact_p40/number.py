@@ -24,7 +24,7 @@ async def async_setup_entry(
         name="Charging current",
         native_unit_of_measurement=UnitOfElectricCurrent.AMPERE,
         native_min_value=6,  # technical minimum
-        native_max_value=63,  # technical maximum
+        native_max_value=32,  # the highest P40 rating, until the wallbox reports its own
         native_step=1,  # technically possible step
     )
     entities.extend([KebaNumber(charging_station, number_description)])

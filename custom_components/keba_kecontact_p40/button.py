@@ -22,11 +22,11 @@ _LOGGER = logging.getLogger(__name__)
 
 
 def _is_socket_version(model: str) -> bool:
-    """Check if the P40 model is a socket/plug version (S0) vs cable version (C6).
+    """Check if the P40 model is a socket version (S0, R0) vs cable version (C6).
 
     Model code pattern: KC-P40-[Leistung][Region]-[Anschluss][Phasen][Zähler]-...
     - C6 = Cable attached (no socket unlock)
-    - S0 = Socket/plug version (has socket unlock feature)
+    - S0 = Socket, R0 = socket with shutter (have the socket unlock feature)
     """
     if not model:
         return False
@@ -36,7 +36,7 @@ def _is_socket_version(model: str) -> bool:
     parts = model.split("-")
     if len(parts) >= 4:
         connection_part = parts[3]  # e.g., "S0S1AM00" or "C6S3AE00"
-        return connection_part.startswith("S0")
+        return connection_part.startswith(("S0", "R0"))
     return False
 
 

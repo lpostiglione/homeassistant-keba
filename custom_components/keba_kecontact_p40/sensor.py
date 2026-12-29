@@ -18,7 +18,6 @@ from homeassistant.const import (
     UnitOfEnergy,
     UnitOfPower,
     UnitOfTemperature,
-    UnitOfTime,
 )
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
@@ -59,12 +58,6 @@ SENSOR_TYPES = [
     SensorEntityDescription(
         key="RFID tag",
         name="RFID tag",
-        icon="mdi:card-account-details-outline",
-        entity_registry_enabled_default=False,
-    ),
-    SensorEntityDescription(
-        key="RFID class",
-        name="RFID class",
         icon="mdi:card-account-details-outline",
         entity_registry_enabled_default=False,
     ),
@@ -138,12 +131,12 @@ SENSOR_TYPES = [
     ),
     SensorEntityDescription(
         key="Output",
-        name="Output",
+        name="Input X1.1",
         entity_registry_enabled_default=False,
     ),
     SensorEntityDescription(
         key="Input",
-        name="Input",
+        name="Input X1.2",
         entity_registry_enabled_default=False,
     ),
     SensorEntityDescription(

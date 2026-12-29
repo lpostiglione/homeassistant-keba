@@ -1,14 +1,13 @@
 """Tests for the P40 integration: polling/auth load on the wallbox, config flow, takeover.
 
-Needs: pytest-homeassistant-custom-component, aioresponses.
+Needs: pytest-homeassistant-custom-component.
 """
 
 import asyncio
 from unittest.mock import AsyncMock, patch
 
 import pytest
-from aioresponses import aioresponses
-from homeassistant.config_entries import ConfigFlow
+from homeassistant.config_entries import ConfigEntryDisabler, ConfigEntryState, ConfigFlow
 from homeassistant.helpers import device_registry as dr, entity_registry as er
 from pytest_homeassistant_custom_component.common import (
     MockConfigEntry,
@@ -38,15 +37,16 @@ def _session(status, end_date=None, sid=1):
     )
 
 
-def _client():
-    client = api.P40ApiClient("wb")
+def _client(http):
+    client = api.P40ApiClient("wb", session=http.create_session(asyncio.get_running_loop()))
     client._access_token, client._refresh_token = "old", "refresh"
     client._username, client._password = "admin", "pw"
     return client
 
 
-def _calls(m, method, path):
-    return m.requests.get((method, URL(BASE + path)), [])
+def _calls(http, method, path):
+    """The (method, url, json, headers) of each matching request the client made."""
+    return [c for c in http.mock_calls if (c[0].upper(), c[1]) == (method, URL(BASE + path))]
 
 
 def test_backoff_doubles_to_cap_and_resets():
@@ -67,50 +67,47 @@ def test_split_sessions_picks_active_and_last_closed():
 
 
 @pytest.mark.asyncio
-async def test_concurrent_refreshes_hit_the_wallbox_once():
-    client = _client()
-    with aioresponses() as m:
-        m.post(BASE + "/v2/jwt/refresh", payload={"accessToken": "new"})
-        results = await asyncio.gather(
-            client._refresh_access_token("old"), client._refresh_access_token("old")
-        )
-        assert results == [True, True]
-        assert len(_calls(m, "POST", "/v2/jwt/refresh")) == 1
-        assert not _calls(m, "POST", "/v2/jwt/login")
+async def test_concurrent_refreshes_hit_the_wallbox_once(aioclient_mock):
+    client = _client(aioclient_mock)
+    aioclient_mock.post(BASE + "/v2/jwt/refresh", json={"accessToken": "new"})
+    results = await asyncio.gather(
+        client._refresh_access_token("old"), client._refresh_access_token("old")
+    )
+    assert results == [True, True]
+    assert len(_calls(aioclient_mock, "POST", "/v2/jwt/refresh")) == 1
+    assert not _calls(aioclient_mock, "POST", "/v2/jwt/login")
     assert client._access_token == "new" and client._refresh_token == "refresh"
     await client._session.close()
 
 
 @pytest.mark.asyncio
-async def test_rate_limited_refresh_does_not_log_in_again():
-    client = _client()
-    with aioresponses() as m:
-        m.post(BASE + "/v2/jwt/refresh", status=503, body="<html>nginx</html>")
-        assert await client._refresh_access_token("old") is False
-        assert not _calls(m, "POST", "/v2/jwt/login")
+async def test_rate_limited_refresh_does_not_log_in_again(aioclient_mock):
+    client = _client(aioclient_mock)
+    aioclient_mock.post(BASE + "/v2/jwt/refresh", status=503, text="<html>nginx</html>")
+    assert await client._refresh_access_token("old") is False
+    assert not _calls(aioclient_mock, "POST", "/v2/jwt/login")
     await client._session.close()
 
 
 @pytest.mark.asyncio
-async def test_rejected_refresh_token_logs_in_again():
-    client = _client()
-    with aioresponses() as m:
-        m.post(BASE + "/v2/jwt/refresh", status=401, payload={"msg": "Token has expired"})
-        m.post(BASE + "/v2/jwt/login", payload={"accessToken": "a2", "refreshToken": "r2"})
-        assert await client._refresh_access_token("old") is True
+async def test_rejected_refresh_token_logs_in_again(aioclient_mock):
+    client = _client(aioclient_mock)
+    aioclient_mock.post(BASE + "/v2/jwt/refresh", status=401, json={"msg": "Token has expired"})
+    aioclient_mock.post(BASE + "/v2/jwt/login", json={"accessToken": "a2", "refreshToken": "r2"})
+    assert await client._refresh_access_token("old") is True
     assert (client._access_token, client._refresh_token) == ("a2", "r2")
     await client._session.close()
 
 
 @pytest.mark.asyncio
-async def test_close_logs_out_with_refresh_token():
-    client = _client()
-    with aioresponses() as m:
-        m.post(BASE + "/v2/jwt/logout", payload={"acceptStatus": "ACCEPTED"})
-        await client.close()
-        (call,) = _calls(m, "POST", "/v2/jwt/logout")
-        assert call.kwargs["json"] == {"refreshToken": "refresh"}
-        assert call.kwargs["headers"]["Authorization"] == "Bearer old"
+async def test_close_logs_out_with_refresh_token(aioclient_mock):
+    client = _client(aioclient_mock)
+    aioclient_mock.post(BASE + "/v2/jwt/logout", json={"acceptStatus": "ACCEPTED"})
+    await client.close()
+    ((_, _, body, headers),) = _calls(aioclient_mock, "POST", "/v2/jwt/logout")
+    assert body == {"refreshToken": "refresh"}
+    assert headers["Authorization"] == "Bearer old"
+    await client._session.close()  # the client only closes a session it made itself
     assert client._access_token is None and client._refresh_token is None
 
 
@@ -199,7 +196,14 @@ class SetupApi(FakeApi):
         super().__init__()
         self.states = [_state()] * 5
 
+    p40 = True
+    logins = 0
+
+    async def is_p40(self):
+        return self.p40
+
     async def login(self, username="admin", password=""):
+        SetupApi.logins += 1
         return self.login_ok
 
     async def get_device_info(self):
@@ -212,7 +216,7 @@ class SetupApi(FakeApi):
         pass
 
 
-def _old_entry(hass):
+def _old_entry(hass, unique_id="1", **kwargs):
     mock_integration(
         hass,
         MockModule(
@@ -223,9 +227,10 @@ def _old_entry(hass):
     )
     mock_platform(hass, f"{OLD_DOMAIN}.config_flow")
     old = MockConfigEntry(
-        domain=OLD_DOMAIN, unique_id="1", title="KEBA P40",
+        domain=OLD_DOMAIN, unique_id=unique_id, title="KEBA P40",
         data={"host": "wb", "password": "pw", "device_type": "p40"},
         options={"rfid": "abc", "rfid_class": "red"},
+        **kwargs,
     )
     old.add_to_hass(hass)
     return old
@@ -246,10 +251,42 @@ async def _start_flow(hass):
     return await hass.config_entries.flow.async_init(DOMAIN, context={"source": "user"})
 
 
-async def test_user_flow_creates_entry(hass, enable_custom_integrations):
-    with patch(f"{PKG}.config_flow.P40ApiClient", SetupApi), patch(
-        f"{PKG}.async_setup_entry", return_value=True
+@pytest.fixture
+def no_setup():
+    """Create entries without setting them up.
+
+    Name it before `hass` in a test's arguments: Home Assistant unloads the entries when
+    `hass` is torn down, and an entry that was never set up has nothing to close.
+    """
+    with patch.multiple(
+        PKG,
+        async_setup_entry=AsyncMock(return_value=True),
+        async_unload_entry=AsyncMock(return_value=True),
     ):
+        yield
+
+
+# What the combined integration created for a P40, read from a running installation.
+OLD_P40_ENTITIES = {
+    "binary_sensor": [
+        "Plug_charging_station", "Plug_locked", "Authreq", "AuthON", "X2 phaseSwitch",
+        "State_on", "Plug_EV", "Session Active",
+    ],
+    "button": ["request_data", "restart"],
+    "lock": ["Authreq"],
+    "number": ["Curr user"],
+    "sensor": [
+        "RFID tag", "RFID class", "PF", "U1", "U2", "U3", "I1", "I2", "I3", "Max curr",
+        "Max curr %", "Curr HW", "Output", "Input", "State", "Plug", "Session ID", "E start",
+        "started", "ended", "reason", "Phases Supported", "Raw State", "Error Code", "Model",
+        "Firmware Version", "P", "Curr offered", "Phase Used", "E pres", "Curr user",
+        "State_details", "Temperature", "E total",
+    ],
+}
+
+
+async def test_user_flow_creates_entry(no_setup, hass, enable_custom_integrations):
+    with patch(f"{PKG}.config_flow.P40ApiClient", SetupApi):
         result = await _start_flow(hass)
         assert (result["type"], result["step_id"]) == ("form", "user")
         result = await hass.config_entries.flow.async_configure(
@@ -270,12 +307,44 @@ async def test_user_flow_reports_failed_login(hass, enable_custom_integrations):
     assert (result["type"], result["errors"]) == ("form", {"base": "cannot_connect"})
 
 
-async def test_flow_offers_to_move_the_old_entry(hass, enable_custom_integrations):
-    _old_entry(hass)
-    with patch(f"{PKG}.async_setup_entry", return_value=True):
+async def test_user_flow_sends_no_password_to_a_host_that_is_no_p40(
+    hass, enable_custom_integrations
+):
+    with patch(f"{PKG}.config_flow.P40ApiClient", SetupApi), patch.object(
+        SetupApi, "p40", False
+    ), patch.object(SetupApi, "logins", 0):
         result = await _start_flow(hass)
-        assert (result["type"], result["step_id"]) == ("form", "migrate")
-        result = await hass.config_entries.flow.async_configure(result["flow_id"], {})
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"], {"host": "nas", "password": "pw"}
+        )
+        assert SetupApi.logins == 0
+    assert (result["type"], result["errors"]) == ("form", {"base": "cannot_connect"})
+
+
+async def test_flow_does_not_offer_a_disabled_old_entry(hass, enable_custom_integrations):
+    _old_entry(hass, disabled_by=ConfigEntryDisabler.USER)
+    result = await _start_flow(hass)
+    assert (result["type"], result["step_id"]) == ("form", "user")
+
+
+async def test_migrate_form_only_moves_the_entry_it_named(
+    no_setup, hass, enable_custom_integrations
+):
+    _old_entry(hass)
+    _old_entry(hass, unique_id="2")
+    first, second = await _start_flow(hass), await _start_flow(hass)  # both name wallbox 1
+    result = await hass.config_entries.flow.async_configure(first["flow_id"], {})
+    assert result["result"].unique_id == "1"
+    result = await hass.config_entries.flow.async_configure(second["flow_id"], {})
+    assert (result["type"], result["reason"]) == ("abort", "already_configured")
+    assert [e.unique_id for e in hass.config_entries.async_entries(DOMAIN)] == ["1"]
+
+
+async def test_flow_offers_to_move_the_old_entry(no_setup, hass, enable_custom_integrations):
+    _old_entry(hass)
+    result = await _start_flow(hass)
+    assert (result["type"], result["step_id"]) == ("form", "migrate")
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], {})
     entry = result["result"]
     assert entry.data == {"host": "wb", "password": "pw"}
     assert (entry.unique_id, entry.options) == ("1", {"rfid": "abc"})
@@ -284,7 +353,7 @@ async def test_flow_offers_to_move_the_old_entry(hass, enable_custom_integration
 async def test_setup_takes_over_old_entry_and_keeps_entity_ids(
     hass, enable_custom_integrations, old_integration_loadable
 ):
-    old = _old_entry(hass)
+    old = _old_entry(hass, pref_disable_polling=True)
     assert await hass.config_entries.async_setup(old.entry_id)  # still running, as after an update
     dev_reg, ent_reg = dr.async_get(hass), er.async_get(hass)
     device = dev_reg.async_get_or_create(
@@ -311,10 +380,39 @@ async def test_setup_takes_over_old_entry_and_keeps_entity_ids(
     assert hass.states.get("sensor.my_power").state != "unavailable"  # the new entity owns it
     assert ent_reg.async_get_entity_id("sensor", DOMAIN, f"{DOMAIN}-1-P") == "sensor.my_power"
     moved_device = dev_reg.async_get(device.id)
-    assert moved_device.config_entries == {new.entry_id}
+    assert moved_device.config_entry_id == new.entry_id
     assert moved_device.identifiers == {(DOMAIN, "1")}
     assert moved_device.name_by_user == "Wallbox"
     assert len(dev_reg.devices) == 1  # no second device next to the old one
-    # the same entity set the combined integration created for a P40
-    assert len(er.async_entries_for_config_entry(ent_reg, new.entry_id)) == 46
+    assert new.pref_disable_polling
+    # the same entities, by unique ID, that the combined integration created for a P40
+    created = {
+        (e.domain, e.unique_id.removeprefix(f"{DOMAIN}-1-"))
+        for e in er.async_entries_for_config_entry(ent_reg, new.entry_id)
+    }
+    assert created == {(d, key) for d, keys in OLD_P40_ENTITIES.items() for key in keys}
+    assert all(e.device_id == device.id for e in ent_reg.entities.values())
     assert await hass.config_entries.async_unload(new.entry_id)
+
+
+@pytest.mark.parametrize(
+    ("login_ok", "entry_serial"),
+    [(False, "1"), (True, "2")],  # login refused; the host answers as wallbox 1, not 2
+)
+async def test_setup_leaves_the_old_entry_alone_until_the_wallbox_is_confirmed(
+    hass, enable_custom_integrations, old_integration_loadable, login_ok, entry_serial
+):
+    old = _old_entry(hass, unique_id=entry_serial)
+    assert await hass.config_entries.async_setup(old.entry_id)
+    ent_reg = er.async_get(hass)
+    power = ent_reg.async_get_or_create("sensor", OLD_DOMAIN, "keba-1-P", config_entry=old)
+
+    new = MockConfigEntry(
+        domain=DOMAIN, unique_id=entry_serial, data={"host": "wb", "password": "pw"}
+    )
+    new.add_to_hass(hass)
+    with patch(f"{PKG}.P40ApiClient", SetupApi), patch.object(SetupApi, "login_ok", login_ok):
+        assert not await hass.config_entries.async_setup(new.entry_id)
+
+    assert old.state is ConfigEntryState.LOADED
+    assert ent_reg.async_get(power.entity_id).platform == OLD_DOMAIN

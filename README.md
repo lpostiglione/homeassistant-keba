@@ -18,6 +18,8 @@ The integration polls every 15 seconds, backs off when the wallbox does not answ
 
 ## Install
 
+Needs Home Assistant 2026.10 or newer.
+
 1. Open the Marketplace (HACS on older Home Assistant versions) and choose **Custom repositories**.
 2. Add `https://github.com/lpostiglione/homeassistant-keba` as an **Integration**.
 3. Download **KEBA KeContact P40** and restart Home Assistant.
@@ -39,17 +41,16 @@ If you use it with a P40:
 2. Go to **Settings > Devices & services > Add integration** and pick **KEBA KeContact P40**. It finds the wallbox you already set up and offers to move it. Submit.
 3. Delete the folder `config/custom_components/keba` if it is still there, and restart.
 
-The move keeps your device and your entities with their IDs, names, areas and history, so dashboards and automations go on working. Two things change:
+The move keeps your device and your entities with their IDs, names, areas and history, so dashboards and automations go on working. One thing changes: the `keba.*` services are gone. They never reached a P40. Use the charging current number and the lock instead.
 
-- The `keba.*` services are gone. They never reached a P40. Use the charging current number and the lock instead.
-- New installations name the device after its model, so their entity IDs start with `keba_p40_` and no longer with `keba_keba_p40_`. Moved entities keep the IDs they have.
+A disabled wallbox is not moved. Enable it first, or set it up again.
 
 If you use it with a UDP model, switch to [dannerph/homeassistant-keba](https://github.com/dannerph/homeassistant-keba), which this code came from.
 
 ## Development
 
 ```sh
-pip install pytest-homeassistant-custom-component aioresponses
+pip install pytest-homeassistant-custom-component
 pytest
 ```
 

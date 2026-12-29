@@ -118,6 +118,17 @@ class P40ApiClient:
             await self._session.close()
             self._session = None
 
+    async def is_p40(self) -> bool:
+        """Whether the host answers like a P40. Asked before any password is sent to it."""
+        session = await self._ensure_session()
+        # Firmware 2.4.0 can answer /serialnumber with HTTP 500, hence /version as well.
+        for path in ("/serialnumber", "/version"):
+            async with asyncio.timeout(API_TIMEOUT):
+                async with session.get(f"{self._base_url}{path}", ssl=False) as response:
+                    if response.status in (200, 401):
+                        return True
+        return False
+
     async def login(self, username: str = "admin", password: str = "") -> bool:
         """Login to the P40 charging station."""
         _LOGGER.info("Attempting login to P40 at %s with username=%s", self._base_url, username)

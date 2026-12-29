@@ -34,6 +34,7 @@ async def _async_take_over_old_entry(hass: HomeAssistant, entry: ConfigEntry) ->
             for old_entry in hass.config_entries.async_entries(OLD_DOMAIN)
             if old_entry.unique_id == entry.unique_id
             and old_entry.data.get("device_type") == "p40"
+            and not old_entry.disabled_by  # a disabled entry stays as its owner left it
         ),
         None,
     )
@@ -47,15 +48,12 @@ async def _async_take_over_old_entry(hass: HomeAssistant, entry: ConfigEntry) ->
     elif not old.state.recoverable:  # being set up or unloaded right now
         raise ConfigEntryNotReady(f"The old Keba entry {old.title} is busy")
 
+    hass.config_entries.async_update_entry(
+        entry,
+        pref_disable_new_entities=old.pref_disable_new_entities,
+        pref_disable_polling=old.pref_disable_polling,
+    )
     dev_reg, ent_reg = dr.async_get(hass), er.async_get(hass)
-    for device in dr.async_entries_for_config_entry(dev_reg, old.entry_id):
-        dev_reg.async_update_device(
-            device.id,
-            add_config_entry_id=entry.entry_id,
-            new_identifiers={
-                (DOMAIN, ident[1]) for ident in device.identifiers if ident[0] == OLD_DOMAIN
-            },
-        )
     for entity in er.async_entries_for_config_entry(ent_reg, old.entry_id):
         unique_id = entity.unique_id.replace(f"{OLD_DOMAIN}-", f"{DOMAIN}-", 1)
         if ent_reg.async_get_entity_id(entity.domain, DOMAIN, unique_id):
@@ -67,6 +65,15 @@ async def _async_take_over_old_entry(hass: HomeAssistant, entry: ConfigEntry) ->
             DOMAIN,
             new_config_entry_id=entry.entry_id,
             new_unique_id=unique_id,
+        )
+    # Entities first: moving a device removes the entities its old entry still owns.
+    for device in dr.async_entries_for_config_entry(dev_reg, old.entry_id):
+        dev_reg.async_update_device(
+            device.id,
+            new_config_entry_id=entry.entry_id,
+            new_identifiers={
+                (DOMAIN, ident[1]) for ident in device.identifiers if ident[0] == OLD_DOMAIN
+            },
         )
 
     try:
@@ -82,9 +89,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up a KEBA P40 charging station from a config entry."""
     host = entry.data[CONF_HOST]
 
-    # First, so that two integrations never poll the same wallbox.
-    await _async_take_over_old_entry(hass, entry)
-
     api_client = P40ApiClient(host)
     try:
         if not await api_client.login(password=entry.data.get(CONF_PASSWORD, "")):
@@ -94,11 +98,19 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         device_info = await api_client.get_device_info()
         if not device_info:
             raise ConfigEntryNotReady(f"Failed to get device info from P40 at {host}")
+        if device_info.device_id != entry.unique_id:
+            raise ConfigEntryNotReady(
+                f"{host} is wallbox {device_info.device_id}, not {entry.unique_id}"
+            )
 
         wallbox = await api_client.get_wallbox()
         if not wallbox:
             raise ConfigEntryNotReady(f"No wallbox found on P40 at {host}")
         serial_number = wallbox.get("serialNumber", device_info.device_id)
+
+        # Only now that the login works and this is the same wallbox, and before the
+        # first poll, so that two integrations never poll it side by side.
+        await _async_take_over_old_entry(hass, entry)
 
         charging_station = P40ChargingStation(hass, entry, api_client, serial_number)
         await charging_station.initialize(device_info)

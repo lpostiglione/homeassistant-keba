@@ -32,7 +32,9 @@ async def validate_input(data: dict[str, Any]) -> dict[str, str]:
     """Log in to the wallbox and return its title and serial number."""
     api_client = P40ApiClient(data[CONF_HOST])
     try:
-        logged_in = await api_client.login(password=data.get(CONF_PASSWORD, ""))
+        logged_in = await api_client.is_p40() and await api_client.login(
+            password=data.get(CONF_PASSWORD, "")
+        )
         device_info = await api_client.get_device_info() if logged_in else None
     except Exception as exc:
         raise CannotConnect from exc
@@ -48,6 +50,8 @@ class KebaP40ConfigFlow(ConfigFlow, domain=DOMAIN):
 
     VERSION = 1
 
+    _old_entry_id = ""  # the old entry the migrate form named
+
     def _old_entry(self) -> ConfigEntry | None:
         """Return a P40 entry of the old combined `keba` integration not yet moved here."""
         configured = {entry.unique_id for entry in self._async_current_entries()}
@@ -57,6 +61,7 @@ class KebaP40ConfigFlow(ConfigFlow, domain=DOMAIN):
                 for entry in self.hass.config_entries.async_entries(OLD_DOMAIN)
                 if entry.data.get("device_type") == "p40"
                 and entry.unique_id not in configured
+                and not entry.disabled_by  # a disabled entry stays as its owner left it
             ),
             None,
         )
@@ -65,7 +70,8 @@ class KebaP40ConfigFlow(ConfigFlow, domain=DOMAIN):
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
         """Handle the initial step."""
-        if user_input is None and self._old_entry():
+        if user_input is None and (old := self._old_entry()):
+            self._old_entry_id = old.entry_id
             return await self.async_step_migrate()
 
         errors: dict[str, str] = {}
@@ -91,7 +97,8 @@ class KebaP40ConfigFlow(ConfigFlow, domain=DOMAIN):
         Reuses its host and password; setting up the new entry then takes over its
         device and entities.
         """
-        old = self._old_entry()
+        # The entry the form named, never another one that became eligible meanwhile.
+        old = self.hass.config_entries.async_get_entry(self._old_entry_id)
         if old is None:
             return await self.async_step_user()
         if user_input is None:

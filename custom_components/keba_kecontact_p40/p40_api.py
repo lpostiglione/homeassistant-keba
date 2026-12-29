@@ -9,7 +9,6 @@ import logging
 from typing import Any
 
 import aiohttp
-import async_timeout
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -27,11 +26,6 @@ class P40DeviceInfo:
     model: str = ""
     sw_version: str = ""
     webconfigurl: str = ""
-
-    def available_services(self) -> list:
-        """Return available services (for compatibility with UDP-based devices)."""
-        # P40 devices support basic start/stop services
-        return []  # Services are registered differently for P40
 
 
 @dataclass
@@ -135,7 +129,7 @@ class P40ApiClient:
         url = f"{self._base_url}/v2/jwt/login"
 
         try:
-            async with async_timeout.timeout(API_TIMEOUT):
+            async with asyncio.timeout(API_TIMEOUT):
                 _LOGGER.info("Sending login request to %s", url)
                 async with session.post(
                     url,
@@ -162,7 +156,7 @@ class P40ApiClient:
         if not self._refresh_token:
             return
         try:
-            async with async_timeout.timeout(10):
+            async with asyncio.timeout(10):
                 await self._request("POST", "/v2/jwt/logout", {"refreshToken": self._refresh_token})
         except asyncio.TimeoutError:
             _LOGGER.debug("Logout from P40 at %s timed out", self._host)
@@ -188,7 +182,7 @@ class P40ApiClient:
                 return await self._relogin()
             session = await self._ensure_session()
             try:
-                async with async_timeout.timeout(API_TIMEOUT):
+                async with asyncio.timeout(API_TIMEOUT):
                     async with session.post(
                         f"{self._base_url}/v2/jwt/refresh",
                         headers={"Authorization": f"Bearer {self._refresh_token}"},
@@ -235,7 +229,7 @@ class P40ApiClient:
         headers = {"Authorization": f"Bearer {token}"}
 
         try:
-            async with async_timeout.timeout(API_TIMEOUT):
+            async with asyncio.timeout(API_TIMEOUT):
                 _LOGGER.debug("Sending %s request to %s with params=%s", method, url, params)
                 async with session.request(
                     method, url, json=json_data, headers=headers, ssl=False, params=params
@@ -279,7 +273,7 @@ class P40ApiClient:
 
         serial_number: str | None = None
         try:
-            async with async_timeout.timeout(API_TIMEOUT):
+            async with asyncio.timeout(API_TIMEOUT):
                 async with session.get(url, ssl=False) as response:
                     if response.status == 200:
                         serial_number = (await response.text()).strip()
@@ -299,7 +293,7 @@ class P40ApiClient:
         # Get version info - Note: /version returns a JSON string (e.g., "2.3.0-SNAPSHOT")
         version = ""
         try:
-            async with async_timeout.timeout(API_TIMEOUT):
+            async with asyncio.timeout(API_TIMEOUT):
                 async with session.get(f"{self._base_url}/version", ssl=False) as response:
                     if response.status == 200:
                         version = await response.json()  # Returns a JSON string
@@ -520,12 +514,6 @@ class P40ApiClient:
         """Remove a callback."""
         if callback in self._callbacks:
             self._callbacks.remove(callback)
-
-    async def start_polling(self, serial_number: str, interval: int = 5) -> None:
-        """Start polling for updates (for compatibility with UDP-based implementation)."""
-        # This would be implemented to periodically poll the API
-        # For now, this is a placeholder
-        pass
 
     async def reboot(self) -> bool:
         """Reboot the whole wallbox system (POST /v2/systems/reboot)."""

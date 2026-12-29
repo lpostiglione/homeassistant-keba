@@ -1,0 +1,34 @@
+{
+  "config": {
+    "abort": {
+      "already_configured": "Ladestation bereits konfiguriert."
+    },
+    "error": {
+      "cannot_connect": "Verbindung zur Ladestation nicht möglich. Adresse und Passwort prüfen."
+    },
+    "step": {
+      "migrate": {
+        "description": "{name} unter {host} ist in der alten Keba-Integration eingerichtet. Absenden, um sie in diese Integration zu übernehmen. Die Entitäten behalten ihre IDs, Einstellungen und ihren Verlauf.",
+        "title": "{name} hierher übernehmen"
+      },
+      "user": {
+        "data": {
+          "host": "Host (IP-Adresse)",
+          "password": "Passwort"
+        },
+        "data_description": {
+          "password": "Das Passwort des lokalen admin-Kontos der Wallbox."
+        }
+      }
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "data": {
+          "rfid": "RFID-Tag für die Standard-Authentifizierung (optional)"
+        }
+      }
+    }
+  }
+}

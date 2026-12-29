@@ -1,23 +1,13 @@
 """Number entities for keba."""
 
-from keba_kecontact.charging_station import ChargingStation
-from keba_kecontact.connection import KebaKeContact
-
 from homeassistant.components.number import NumberEntity, NumberEntityDescription
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import CONF_HOST, UnitOfElectricCurrent
+from homeassistant.const import UnitOfElectricCurrent
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from .const import (
-    CHARGING_STATIONS,
-    CONF_DEVICE_TYPE,
-    DEVICE_TYPE_P40,
-    DEVICE_TYPE_UDP,
-    DOMAIN,
-    KEBA_CONNECTION,
-)
 from .entity import KebaBaseEntity
+from .p40_charging_station import P40ChargingStation
 
 
 async def async_setup_entry(
@@ -25,14 +15,8 @@ async def async_setup_entry(
     config_entry: ConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
-    """Set up the Keba charging station number from config entry."""
-    device_type = config_entry.data.get(CONF_DEVICE_TYPE, DEVICE_TYPE_UDP)
-
-    if device_type == DEVICE_TYPE_P40:
-        charging_station = hass.data[DOMAIN][CHARGING_STATIONS][config_entry.entry_id]
-    else:
-        keba: KebaKeContact = hass.data[DOMAIN][KEBA_CONNECTION]
-        charging_station = keba.get_charging_station(config_entry.data[CONF_HOST])
+    """Set up the KEBA P40 number from config entry."""
+    charging_station = config_entry.runtime_data
 
     entities: list[KebaNumber] = []
     number_description = NumberEntityDescription(
@@ -52,7 +36,7 @@ class KebaNumber(KebaBaseEntity, NumberEntity):
 
     def __init__(
         self,
-        charging_station: ChargingStation,
+        charging_station: P40ChargingStation,
         description: NumberEntityDescription,
     ) -> None:
         """Initialize the number entity."""

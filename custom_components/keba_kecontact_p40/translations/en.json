@@ -1,0 +1,34 @@
+{
+  "config": {
+    "abort": {
+      "already_configured": "Charging station already configured."
+    },
+    "error": {
+      "cannot_connect": "Could not connect to the charging station. Check the address and the password."
+    },
+    "step": {
+      "migrate": {
+        "description": "{name} at {host} is set up in the old Keba integration. Submit to move it to this one. Its entities keep their IDs, settings and history.",
+        "title": "Move {name} here"
+      },
+      "user": {
+        "data": {
+          "host": "Host (IP address)",
+          "password": "Password"
+        },
+        "data_description": {
+          "password": "The password of the wallbox's local admin account."
+        }
+      }
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "data": {
+          "rfid": "RFID tag for default authentication (optional)"
+        }
+      }
+    }
+  }
+}

@@ -5,28 +5,18 @@ from collections.abc import Callable, Coroutine
 from dataclasses import dataclass
 from typing import Any
 
-from keba_kecontact.charging_station import ChargingStation
-from keba_kecontact.connection import KebaKeContact
-
 from homeassistant.components.button import (
     ButtonDeviceClass,
     ButtonEntity,
     ButtonEntityDescription,
 )
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import CONF_HOST, EntityCategory
+from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from .const import (
-    CHARGING_STATIONS,
-    CONF_DEVICE_TYPE,
-    DEVICE_TYPE_P40,
-    DEVICE_TYPE_UDP,
-    DOMAIN,
-    KEBA_CONNECTION,
-)
 from .entity import KebaBaseEntity
+from .p40_charging_station import P40ChargingStation
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -54,34 +44,11 @@ def _is_socket_version(model: str) -> bool:
 class KebaButtonEntityDescription(ButtonEntityDescription):
     """Class describing Keba button entities."""
 
-    remote_function: Callable[[ChargingStation], Coroutine[Any, Any, Any]] | None = None
+    remote_function: Callable[[P40ChargingStation], Coroutine[Any, Any, Any]] | None = None
 
 
-# Common button types for all devices
+# Starting and stopping a charge is the lock entity's job, so there are no buttons for it.
 BUTTON_TYPES: tuple[KebaButtonEntityDescription, ...] = (
-    KebaButtonEntityDescription(
-        key="request_data",
-        icon="mdi:refresh",
-        name="Request data",
-        entity_category=EntityCategory.DIAGNOSTIC,
-        remote_function=lambda charging_station: charging_station.request_data(),
-    ),
-    KebaButtonEntityDescription(
-        key="enable",
-        icon="mdi:play",
-        name="Enable",
-        remote_function=lambda charging_station: charging_station.enable(),
-    ),
-    KebaButtonEntityDescription(
-        key="disable",
-        icon="mdi:stop",
-        name="Disable",
-        remote_function=lambda charging_station: charging_station.disable(),
-    ),
-)
-
-# P40 button types - only request_data (Enable/Disable handled by Lock entity)
-P40_BUTTON_TYPES: tuple[KebaButtonEntityDescription, ...] = (
     KebaButtonEntityDescription(
         key="request_data",
         icon="mdi:refresh",
@@ -112,25 +79,13 @@ async def async_setup_entry(
     config_entry: ConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
-    """Set up the keba charging station buttons from config entry."""
-    device_type = config_entry.data.get(CONF_DEVICE_TYPE, DEVICE_TYPE_UDP)
-
-    if device_type == DEVICE_TYPE_P40:
-        charging_station = hass.data[DOMAIN][CHARGING_STATIONS][config_entry.entry_id]
-        # For P40: use P40_BUTTON_TYPES (no Enable/Disable - handled by Lock entity)
-        # Add unlock_socket only for socket versions (S0)
-        button_types = list(P40_BUTTON_TYPES)
-        model = charging_station.get_value("Model") or ""
-        if _is_socket_version(model):
-            _LOGGER.debug("P40 model %s is a socket version, adding unlock button", model)
-            button_types.append(UNLOCK_SOCKET_BUTTON)
-        else:
-            _LOGGER.debug("P40 model %s is a cable version, skipping unlock button", model)
-    else:
-        keba: KebaKeContact = hass.data[DOMAIN][KEBA_CONNECTION]
-        charging_station = keba.get_charging_station(config_entry.data[CONF_HOST])
-        # For UDP: use all buttons including unlock_socket
-        button_types = list(BUTTON_TYPES) + [UNLOCK_SOCKET_BUTTON]
+    """Set up the KEBA P40 buttons from config entry."""
+    charging_station = config_entry.runtime_data
+    button_types = list(BUTTON_TYPES)
+    model = charging_station.get_value("Model") or ""
+    if _is_socket_version(model):
+        _LOGGER.debug("P40 model %s is a socket version, adding unlock button", model)
+        button_types.append(UNLOCK_SOCKET_BUTTON)
 
     entities: list[KebaButton] = []
     entities.extend(
@@ -146,7 +101,7 @@ class KebaButton(KebaBaseEntity, ButtonEntity):
 
     def __init__(
         self,
-        charging_station: ChargingStation,
+        charging_station: P40ChargingStation,
         description: KebaButtonEntityDescription,
     ) -> None:
         """Initialize keba button."""

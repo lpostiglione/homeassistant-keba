@@ -1,13 +1,13 @@
 {
-  "domain": "keba",
-  "name": "Keba Charging Station",
+  "domain": "keba_kecontact_p40",
+  "name": "KEBA KeContact P40",
+  "categories": ["energy.ev_charging"],
   "codeowners": ["@lpostiglione"],
   "config_flow": true,
-  "dependencies": ["network"],
   "documentation": "https://github.com/lpostiglione/homeassistant-keba",
+  "integration_type": "device",
   "iot_class": "local_polling",
   "issue_tracker": "https://github.com/lpostiglione/homeassistant-keba/issues",
-  "loggers": ["keba_kecontact"],
-  "requirements": ["keba-kecontact==4.3.1"],
-  "version": "4.4.0"
+  "requirements": [],
+  "version": "5.0.0"
 }

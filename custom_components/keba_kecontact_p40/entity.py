@@ -1,13 +1,12 @@
-"""Base for all keba entities."""
+"""Base for all KEBA P40 entities."""
 
 from __future__ import annotations
-
-from keba_kecontact.charging_station import ChargingStation
 
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity import Entity, EntityDescription
 
 from .const import DOMAIN
+from .p40_charging_station import P40ChargingStation
 
 
 class KebaBaseEntity(Entity):
@@ -18,7 +17,7 @@ class KebaBaseEntity(Entity):
 
     def __init__(
         self,
-        charging_station: ChargingStation,
+        charging_station: P40ChargingStation,
         description: EntityDescription,
     ) -> None:
         """Initialize sensor."""
@@ -34,19 +33,15 @@ class KebaBaseEntity(Entity):
             identifiers={(DOMAIN, cs_info.device_id)},
             manufacturer=cs_info.manufacturer,
             model=cs_info.model,
-            name=f"{cs_info.manufacturer} {cs_info.model}",
+            name=cs_info.model,
             sw_version=cs_info.sw_version,
             configuration_url=cs_info.webconfigurl,
         )
 
     @property
     def available(self) -> bool:
-        """P40: unavailable while the last poll failed, instead of showing frozen values.
-
-        UDP stations have no coordinator and stay always available as before.
-        """
-        coordinator = getattr(self._charging_station, "coordinator", None)
-        return coordinator is None or coordinator.last_update_success
+        """Unavailable while the last poll failed, instead of showing frozen values."""
+        return self._charging_station.coordinator.last_update_success
 
     def update_callback(self, *args) -> None:
         """Schedule a state update."""

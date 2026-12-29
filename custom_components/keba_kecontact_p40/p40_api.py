@@ -258,9 +258,8 @@ class P40ApiClient:
                     _LOGGER.debug("Response from %s: status=%s", path, response.status)
                     # 202: the vendor's API description lists it next to 200 for a wallbox read
                     if response.status in (200, 201, 202):
-                        response_data = await response.json()
-                        _LOGGER.debug("Response data from %s: %s", path, response_data)
-                        return response_data
+                        # Not logged: session answers carry the RFID tokens
+                        return await response.json()
                     elif response.status == 401 and _retry_on_401:
                         # Token expired, try to refresh
                         # Normal: the access token lives 15 minutes.
@@ -281,8 +280,9 @@ class P40ApiClient:
                         )
                         return None
         except (asyncio.TimeoutError, aiohttp.ClientError) as err:
+            # aiohttp errors quote the whole URL, and a query can carry the RFID token
             _LOGGER.error("Error during request to %s: %s (type: %s)",
-                         path, err, type(err).__name__, exc_info=True)
+                         path, "details withheld" if params else err, type(err).__name__)
             return None
 
     async def get_device_info(self) -> P40DeviceInfo | None:
@@ -394,12 +394,13 @@ class P40ApiClient:
         meter = None
         if meter_data:
             meter = P40MeterInfo(
-                meter_value=meter_data.get("meterValue", 0),
-                total_active_power=meter_data.get("totalActivePower", 0),
-                total_power_factor=meter_data.get("totalPowerFactor", 0),
-                phases_supported=meter_data.get("phasesSupported", 0),
-                current_offered=meter_data.get("currentOffered", 0),
-                temperature=meter_data.get("temperature", 0),
+                # A reading the wallbox leaves out stays unknown: 0 would be a wrong reading
+                meter_value=meter_data.get("meterValue"),
+                total_active_power=meter_data.get("totalActivePower"),
+                total_power_factor=meter_data.get("totalPowerFactor"),
+                phases_supported=meter_data.get("phasesSupported"),
+                current_offered=meter_data.get("currentOffered"),
+                temperature=meter_data.get("temperature"),
                 lines=meter_data.get("lines") or [],
             )
 
@@ -510,8 +511,8 @@ class P40ApiClient:
         limit: int = 10,
         order_field: str = "SESSION_START_DATE",
         order_dir: str = "DESC",
-    ) -> list[P40SessionInfo]:
-        """Get charging sessions.
+    ) -> list[P40SessionInfo] | None:
+        """Get charging sessions. None when the request failed.
 
         Args:
             serial_number: Filter by wallbox serial number
@@ -531,8 +532,8 @@ class P40ApiClient:
             params["filters"] = f"SOCKET_SERIAL_NUMBER={serial_number}"
 
         data = await self._request("GET", "/v2/sessions", params=params)
-        if not data:
-            return []
+        if data is None:
+            return None
 
         # API returns {'sessions': [...]} not a direct list
         sessions_list = data.get("sessions", []) if isinstance(data, dict) else data

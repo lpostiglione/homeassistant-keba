@@ -107,10 +107,9 @@ class P40ChargingStation:
 
     async def _async_update_data(self) -> dict[str, Any]:
         """Coordinator update: poll the wallbox, back off while it fails."""
-        force, self._force_refresh = self._force_refresh, False
         ok, reason = False, "no valid answer from the wallbox"
         try:
-            ok = await self._update_state(force)
+            ok = await self._update_state()
         except Exception as err:  # noqa: BLE001 - any failure must still feed the backoff
             reason = repr(err)
         delay = next_poll_delay(self.coordinator.update_interval.total_seconds(), ok)
@@ -124,18 +123,18 @@ class P40ChargingStation:
         self._force_refresh |= force
         await self.coordinator.async_refresh()
 
-    async def _update_state(self, force: bool = False) -> bool:
-        """Update the state cache from the API. Returns False if the wallbox didn't answer.
-
-        force: also re-read sessions and load management config (after our own actions).
-        """
+    async def _update_state(self) -> bool:
+        """Update the state cache from the API. Returns False if the wallbox didn't answer."""
         async with self._update_lock:
-            return await self._update_state_locked(force)
+            return await self._update_state_locked()
 
-    async def _update_state_locked(self, force: bool) -> bool:
+    async def _update_state_locked(self) -> bool:
         state = await self._api.get_wallbox_state(self._serial_number)
         if not state:
             return False
+        # A forced refresh (after our own actions) also re-reads sessions and the load management
+        # config. It waits for a poll the wallbox answers, so a failed one cannot swallow it.
+        force, self._force_refresh = self._force_refresh, False
 
         now = time.monotonic()
         slow_due = force or now >= self._next_slow_refresh
@@ -155,18 +154,27 @@ class P40ChargingStation:
         state_key = (state.state, state.session_active, state.vehicle_plugged)
         if slow_due or state_key != self._last_state_key:
             sessions = await self._api.get_sessions(self._serial_number, limit=5)
-            self._current_session, last_closed = split_sessions(sessions)
-            if last_closed:
-                self._last_completed_session = last_closed
-            # A just-started session may not be in the session list yet: look again on the next
-            # polls, but not forever (every request is logged on the wallbox, see above)
-            missing = state.session_active and not self._current_session
-            self._session_lookups = self._session_lookups + 1 if missing else 0
-            if not missing or self._session_lookups >= SESSION_LOOKUPS:
+            if sessions is None:
+                # The request failed: keep the sessions we know and ask again soon
+                self._next_slow_refresh = min(self._next_slow_refresh, now + SLOW_RETRY)
                 self._last_state_key = state_key
+            else:
+                self._current_session, last_closed = split_sessions(sessions)
+                if last_closed:
+                    self._last_completed_session = last_closed
+                # A just-started session may not be in the session list yet: look again on the
+                # next polls, whatever the state then (it may have ended meanwhile), but not
+                # forever (every request is logged on the wallbox, see above)
+                missing = state.session_active and not self._current_session
+                self._session_lookups = self._session_lookups + 1 if missing else 0
+                done = not missing or self._session_lookups >= SESSION_LOOKUPS
+                self._last_state_key = state_key if done else None
+            # Session IDs only: the sessions carry the RFID tokens
             _LOGGER.debug(
                 "Sessions for %s: current=%s, last completed=%s",
-                self._serial_number, self._current_session, self._last_completed_session,
+                self._serial_number,
+                self._current_session and self._current_session.id,
+                self._last_completed_session and self._last_completed_session.id,
             )
 
         # Map P40 state to the format expected by entities
@@ -198,17 +206,19 @@ class P40ChargingStation:
         # P40-specific: Phases supported
         self._state_cache["Phases Supported"] = meter.phases_supported
 
-        # Phase currents and voltages: under the phases the wallbox names when it names every
-        # line, else by position. A phase that is not in the answer reads unknown.
+        # Phase currents and voltages, under the phase the wallbox names for each line; by
+        # position only when it names none. A phase that is not in the answer, or that the
+        # answer does not tell apart (no name, the same name twice), reads unknown.
         lines = meter.lines[:3]
         names = [line.get("socketPhase") for line in lines]
-        named = len(set(names)) == len(names) and all(n in ("L1", "L2", "L3") for n in names)
+        if not any(names):
+            names = ["L1", "L2", "L3"][: len(lines)]
         for n in "123":
             self._state_cache[f"I{n}"] = self._state_cache[f"U{n}"] = None
-        for i, line in enumerate(lines, 1):
-            n = names[i - 1][1] if named else i
-            self._state_cache[f"I{n}"] = _scaled(line.get("current"), 1000)  # mA to A
-            self._state_cache[f"U{n}"] = line.get("voltage")
+        for name, line in zip(names, lines):
+            if name in ("L1", "L2", "L3") and names.count(name) == 1:
+                self._state_cache[f"I{name[1]}"] = _scaled(line.get("current"), 1000)  # mA to A
+                self._state_cache[f"U{name[1]}"] = line.get("voltage")
 
         # Max current and percentage
         self._state_cache["Curr HW"] = self._state_cache["Max curr"] = _scaled(

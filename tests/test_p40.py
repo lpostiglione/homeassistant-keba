@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+import aiohttp
 import pytest
 from homeassistant.config_entries import ConfigEntryDisabler, ConfigEntryState, ConfigFlow
 from homeassistant.exceptions import HomeAssistantError
@@ -149,9 +150,29 @@ async def test_start_charging_sends_the_token_as_query_parameter(aioclient_mock,
     assert await client.start_charging("1", "A2D80F8E") is True
     method, url, body, _ = aioclient_mock.mock_calls[-1]
     assert (dict(url.query), body) == ({"id": "A2D80F8E"}, None)
-    assert "A2D80F8E" not in caplog.text  # the token is a credential
     assert await client.start_charging("1") is True
     assert not aioclient_mock.mock_calls[-1][1].query
+
+    # The token is a credential: not in the log, also not when a request fails or lists it
+    aioclient_mock.clear_requests()
+    aioclient_mock.post(  # aiohttp's errors quote the URL of the request
+        BASE + "/v2/wallboxes/1/start-charging",
+        exc=aiohttp.ClientError(f"url='{BASE}/v2/wallboxes/1/start-charging?id=A2D80F8E'"),
+    )
+    assert await client.start_charging("1", "A2D80F8E") is False
+    aioclient_mock.get(BASE + "/v2/sessions", json={"sessions": [{"id": 7, "tokenId": "A2D80F8E"}]})
+    assert [s.token_id for s in await client.get_sessions("1")] == ["A2D80F8E"]
+    assert "Error during request" in caplog.text and "A2D80F8E" not in caplog.text
+    await client._session.close()
+
+
+async def test_failed_session_request_and_left_out_readings_are_not_empty_answers(aioclient_mock):
+    client = _client(aioclient_mock)
+    aioclient_mock.get(BASE + "/v2/sessions", status=500, text="Internal Server Error")
+    assert await client.get_sessions("1") is None
+    aioclient_mock.get(BASE + "/v2/wallboxes/1", json={"serialNumber": "1", "meter": {"lines": []}})
+    meter = (await client.get_wallbox_state("1")).meter
+    assert (meter.meter_value, meter.total_active_power, meter.current_offered) == (None,) * 3
     await client._session.close()
 
 
@@ -304,22 +325,29 @@ async def test_session_lookups_start_over_with_each_session(hass):
     cs = _station(hass, fake)
     for _ in range(8):
         await cs.coordinator.async_refresh()
-    # first poll, two lookups for the session that went away, three for the next one
-    assert fake.session_calls == 1 + 2 + station.SESSION_LOOKUPS
+    # first poll, two lookups for the session that went away, one for how it ended,
+    # three for the next one
+    assert fake.session_calls == 1 + 2 + 1 + station.SESSION_LOOKUPS
     await cs.close()
 
 
 async def test_failed_limit_read_shows_unknown_and_is_read_again_soon(hass):
     fake = FakeApi()
-    fake.states = [_state() for _ in range(4)]
+    fake.states = [_state() for _ in range(5)]
     cs = _station(hass, fake)
     clock = SimpleNamespace(now=1000.0)
     with patch.object(station, "time", SimpleNamespace(monotonic=lambda: clock.now)):
         await cs.coordinator.async_refresh()
         assert cs.get_value("Curr user") == 16.0
+        fake.limit = "10000"
+        fake.states[0:0] = [None, _state()]
+        await cs.set_current_max_permanent(10)  # accepted, but the wallbox does not answer
+        await cs.coordinator.async_refresh()  # the next poll still reads the limit again
+        assert cs.get_value("Curr user") == 10.0  # not the 16 A from before
+
         fake.limit = None
-        await cs.set_current_max_permanent(10)  # accepted, but the read after it fails
-        assert cs.get_value("Curr user") is None  # not the 16 A from before
+        await cs.set_current_max_permanent(12)  # accepted, but the read of the limit fails
+        assert cs.get_value("Curr user") is None
         fake.limit = "10000"
         clock.now += station.SLOW_RETRY - 1
         await cs.coordinator.async_refresh()
@@ -337,17 +365,19 @@ async def test_phase_readings_do_not_go_stale_or_overwrite_each_other(hass):
         _state(meter=_meter([{"socketPhase": "L2", "current": 5000, "voltage": 230}])),
         _state(meter=_meter([{"socketPhase": "L2", "current": 5000, "voltage": 230},
                              {"current": 9000, "voltage": 229}])),
+        _state(meter=_meter([{"current": 7000, "voltage": 228}, {"current": 9000, "voltage": 229}])),
         _state(),  # no meter in the answer
     ]
     cs = _station(hass, fake)
     readings = []
-    for _ in range(4):
+    for _ in range(5):
         await cs.coordinator.async_refresh()
         readings.append([cs.get_value(key) for key in ("I1", "I2", "I3", "U1", "U2")])
     assert readings == [
         [8.0, None, None, 231, None],
         [None, 5.0, None, None, 230],  # L1 is gone, not still 8 A
-        [5.0, 9.0, None, 230, 229],  # not every line is named: by position, nothing overwritten
+        [None, 5.0, None, None, 230],  # the line without a name is not guessed onto a phase
+        [7.0, 9.0, None, 228, 229],  # no line is named: by position
         [None, None, None, None, None],
     ]
     await cs.close()
@@ -421,6 +451,29 @@ async def test_lock_and_session_energy_follow_the_session(hass):
 
     await cs.coordinator.async_refresh()  # the next session is open but not listed yet
     assert (cs.get_value("Authreq"), cs.get_value("E pres")) == (0, None)  # not the last 13.5
+
+
+async def test_failed_session_lookup_keeps_the_sessions_and_asks_again_soon(hass):
+    fake = FakeApi()
+    fake.states = [_state(session_active=True, meter=_meter([], value=3_000_000))] + [
+        _state(meter=_meter([], value=3_000_000)) for _ in range(3)
+    ]
+    fake.sessions = [_session("PWM_CHARGING", sid=2),
+                     _session("CLOSED", end_date=5, sid=1, energy=13_000_000)]
+    cs = _station(hass, fake)
+    clock = SimpleNamespace(now=1000.0)
+    with patch.object(station, "time", SimpleNamespace(monotonic=lambda: clock.now)):
+        await cs.coordinator.async_refresh()
+        fake.sessions = None  # the session ends, and the lookup for it fails
+        await cs.coordinator.async_refresh()
+        assert cs.get_value("E pres") == 3.0  # not the 13 kWh of the session before
+        await cs.coordinator.async_refresh()
+        assert fake.session_calls == 2  # not on every poll
+        fake.sessions = [_session("CLOSED", end_date=9, sid=2, energy=3_000_000)]
+        clock.now += station.SLOW_RETRY
+        await cs.coordinator.async_refresh()
+        assert (fake.session_calls, cs.get_value("E pres")) == (3, 3.0)
+    await cs.close()
     await cs.close()
 
 

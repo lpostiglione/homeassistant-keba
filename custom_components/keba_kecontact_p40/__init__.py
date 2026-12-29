@@ -5,7 +5,7 @@ import logging
 from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from homeassistant.const import CONF_HOST, CONF_PASSWORD, Platform
 from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
+from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryError, ConfigEntryNotReady
 from homeassistant.helpers import device_registry as dr, entity_registry as er
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
@@ -98,6 +98,12 @@ async def _async_move_old_entry(
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up a KEBA P40 charging station from a config entry."""
     host = entry.data[CONF_HOST]
+    # An earlier version could store one wallbox with and without quotes around its serial
+    # number. Only one of the two may poll it.
+    if entry.unique_id != bare(entry.unique_id) and hass.config_entries.async_entry_for_domain_unique_id(
+        DOMAIN, bare(entry.unique_id)
+    ):
+        raise ConfigEntryError("This wallbox has a second entry. Remove one of the two.")
 
     # The wallbox has a self-signed certificate
     api_client = P40ApiClient(host, async_get_clientsession(hass, verify_ssl=False))

@@ -143,7 +143,8 @@ async def test_get_wallbox_prefers_the_serial_it_is_given(aioclient_mock):
     assert await client.get_wallbox() is None
     aioclient_mock.clear_requests()
     aioclient_mock.get(BASE + "/v2/wallboxes", json={"wallboxes": [{"serialNumber": "1"}]})
-    assert (await client.get_wallbox(prefer="9"))["serialNumber"] == "1"  # the only one
+    assert await client.get_wallbox(prefer="9") is None  # the only one, but another wallbox
+    assert (await client.get_wallbox())["serialNumber"] == "1"
     await client._session.close()
 
 
@@ -158,6 +159,7 @@ async def test_get_wallbox_prefers_the_serial_it_is_given(aioclient_mock):
         ((500, ""), (200, [{"serialNumber": "1"}, {"serialNumber": "2"}]), None),
         ((200, "9"), (200, [{"serialNumber": "1"}, {"serialNumber": "2"}]), None),
         # the serial number is public; without the request that needs the login it is no proof
+        ((200, "9"), (200, [{"serialNumber": "1"}]), None),  # the only one, but another one
         ((200, "1"), (500, []), None),
         ((200, "1"), (200, []), None),
     ],
@@ -176,9 +178,12 @@ async def test_login_without_a_token_is_no_login_and_its_answer_is_not_logged(
     aioclient_mock, caplog
 ):
     client = _client(aioclient_mock)
-    client._access_token = client._refresh_token = None
     aioclient_mock.post(BASE + "/v2/jwt/login", json={"msg": "ok"})
+    aioclient_mock.post(BASE + "/v2/jwt/refresh", json={"msg": "ok"})
     assert await client.login(password="pw") is False
+    assert await client._refresh_access_token("old") is False
+    # The token in use stays: without one, no later request would be sent to log in again
+    assert (client._access_token, client._refresh_token) == ("old", "refresh")
     aioclient_mock.clear_requests()
     aioclient_mock.post(BASE + "/v2/jwt/login", content=b'\xff{"accessToken": "TOKEN-A"}')
     assert await client.login(password="pw") is False
@@ -256,6 +261,9 @@ async def test_failed_session_request_and_left_out_readings_are_not_empty_answer
     assert (meter.meter_value, meter.total_active_power, meter.current_offered) == (None,) * 3
     # Flags the wallbox leaves out are unknown, not "off"
     assert (state.vehicle_plugged, state.session_active, state.x11active) == (None,) * 3
+    assert (state.phase_used, state.model) == (None, None)  # not an empty text
+    session = client._parse_session({})
+    assert (session.id, session.energy_consumed) == (None, None)  # not session 0 with 0 Wh
     aioclient_mock.clear_requests()
     aioclient_mock.get(BASE + "/v2/wallboxes/1", json={"serialNumber": "1"})
     assert await client.get_wallbox_state("1") is None  # no state: not an answer to show
@@ -1004,29 +1012,31 @@ async def test_migrate_form_does_not_move_an_entry_that_took_the_named_ones_plac
     assert (result["type"], result["data"]) == ("create_entry", {"host": "wb", "password": "pw"})
 
 
+# with quotes: as a wallbox that answers /serialnumber with a JSON string was stored
+@pytest.mark.parametrize("serial", ["1", '"1"'])
 async def test_setup_takes_over_old_entry_and_keeps_entity_ids(
-    hass, enable_custom_integrations, old_integration_loadable
+    hass, enable_custom_integrations, old_integration_loadable, serial
 ):
-    old = _old_entry(hass, pref_disable_polling=True)
+    old = _old_entry(hass, unique_id=serial, pref_disable_polling=True)
     assert await hass.config_entries.async_setup(old.entry_id)  # still running, as after an update
     dev_reg, ent_reg = dr.async_get(hass), er.async_get(hass)
     device = dev_reg.async_get_or_create(
-        config_entry_id=old.entry_id, identifiers={(OLD_DOMAIN, "1")}, name="KEBA KEBA P40"
+        config_entry_id=old.entry_id, identifiers={(OLD_DOMAIN, serial)}, name="KEBA KEBA P40"
     )
     dev_reg.async_update_device(device.id, name_by_user="Wallbox")
     power = ent_reg.async_get_or_create(
-        "sensor", OLD_DOMAIN, "keba-1-P", config_entry=old, device_id=device.id
+        "sensor", OLD_DOMAIN, f"keba-{serial}-P", config_entry=old, device_id=device.id
     )
     ent_reg.async_update_entity(power.entity_id, new_entity_id="sensor.my_power")
     # an entity this version no longer has: it never showed a value
     ent_reg.async_get_or_create(
-        "sensor", OLD_DOMAIN, "keba-1-RFID class", config_entry=old, device_id=device.id
+        "sensor", OLD_DOMAIN, f"keba-{serial}-RFID class", config_entry=old, device_id=device.id
     )
     # what an unloaded entity leaves behind
     hass.states.async_set("sensor.my_power", "unavailable", {"restored": True})
 
     new = MockConfigEntry(
-        domain=DOMAIN, unique_id="1",
+        domain=DOMAIN, unique_id=serial,
         data={"host": "wb", "password": "pw", "take_over": old.entry_id},
     )
     new.add_to_hass(hass)
@@ -1038,12 +1048,12 @@ async def test_setup_takes_over_old_entry_and_keeps_entity_ids(
     assert new.data == {"host": "wb", "password": "pw"}  # once: no later setup looks again
     moved = ent_reg.async_get("sensor.my_power")
     assert (moved.platform, moved.config_entry_id) == (DOMAIN, new.entry_id)
-    assert moved.unique_id == f"{DOMAIN}-1-P"
+    assert moved.unique_id == f"{DOMAIN}-{serial}-P"
     assert hass.states.get("sensor.my_power").state != "unavailable"  # the new entity owns it
-    assert ent_reg.async_get_entity_id("sensor", DOMAIN, f"{DOMAIN}-1-P") == "sensor.my_power"
+    assert ent_reg.async_get_entity_id("sensor", DOMAIN, f"{DOMAIN}-{serial}-P") == "sensor.my_power"
     moved_device = dev_reg.async_get(device.id)
     assert moved_device.config_entry_id == new.entry_id
-    assert moved_device.identifiers == {(DOMAIN, "1")}
+    assert moved_device.identifiers == {(DOMAIN, serial)}
     assert moved_device.name_by_user == "Wallbox"
     assert len(dev_reg.devices) == 1  # no second device next to the old one
     assert new.pref_disable_polling
@@ -1053,10 +1063,38 @@ async def test_setup_takes_over_old_entry_and_keeps_entity_ids(
         (e.domain, e.unique_id) for e in er.async_entries_for_config_entry(ent_reg, new.entry_id)
     }
     assert created == {
-        (d, f"{DOMAIN}-1-{key}") for d, keys in OLD_P40_ENTITIES.items() for key in keys
+        (d, f"{DOMAIN}-{serial}-{key}") for d, keys in OLD_P40_ENTITIES.items() for key in keys
     }
     assert all(e.device_id == device.id for e in ent_reg.entities.values())
     assert await hass.config_entries.async_unload(new.entry_id)
+
+
+async def test_flow_keeps_the_serial_number_as_the_old_entry_wrote_it(
+    no_setup, hass, enable_custom_integrations
+):
+    _old_entry(hass, unique_id='"1"')
+    with patch(f"{PKG}.config_flow.P40ApiClient", SetupApi):
+        result = await _start_flow(hass)
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"], {"host": "wb", "password": "pw"}
+        )
+        assert result["step_id"] == "migrate"
+        result = await hass.config_entries.flow.async_configure(result["flow_id"], {})
+    assert result["result"].unique_id == '"1"'  # the moved entities' IDs are made from it
+
+
+async def test_a_wallbox_stored_twice_is_polled_by_one_entry(hass, enable_custom_integrations):
+    plain = MockConfigEntry(domain=DOMAIN, unique_id="1", data={"host": "wb"})
+    quoted = MockConfigEntry(domain=DOMAIN, unique_id='"1"', data={"host": "wb"})
+    plain.add_to_hass(hass)
+    quoted.add_to_hass(hass)
+    with patch(f"{PKG}.P40ApiClient", SetupApi):
+        await hass.config_entries.async_setup(plain.entry_id)  # sets up both
+        await hass.async_block_till_done()
+        assert (plain.state, quoted.state) == (
+            ConfigEntryState.LOADED, ConfigEntryState.SETUP_ERROR
+        )
+        assert await hass.config_entries.async_unload(plain.entry_id)
 
 
 @pytest.mark.parametrize(

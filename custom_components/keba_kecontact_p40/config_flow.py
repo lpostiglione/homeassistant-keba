@@ -158,6 +158,8 @@ class KebaP40ConfigFlow(ConfigFlow, domain=DOMAIN):
                 step_id="migrate",
                 description_placeholders={"name": old.title, "entities": str(len(kept))},
             )
+        # Its serial number as the old entry wrote it: the entities' IDs are made from it
+        await self.async_set_unique_id(old.unique_id, raise_on_progress=False)
         return self.async_create_entry(
             title=old.title, data={**self._data, CONF_TAKE_OVER: old.entry_id}
         )

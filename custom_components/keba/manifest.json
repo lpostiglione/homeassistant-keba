@@ -1,12 +1,13 @@
 {
   "domain": "keba",
   "name": "Keba Charging Station",
-  "codeowners": ["@dannerph"],
+  "codeowners": ["@lpostiglione"],
   "config_flow": true,
   "dependencies": ["network"],
-  "documentation": "https://www.home-assistant.io/integrations/keba",
+  "documentation": "https://github.com/lpostiglione/homeassistant-keba",
   "iot_class": "local_polling",
+  "issue_tracker": "https://github.com/lpostiglione/homeassistant-keba/issues",
   "loggers": ["keba_kecontact"],
   "requirements": ["keba-kecontact==4.3.1"],
-  "version": "4.3.2"
+  "version": "4.4.0"
 }

@@ -1,15 +1,29 @@
 {
   "config": {
     "abort": {
-      "already_configured": "Charging station already configured."
+      "already_configured": "This charging station is already set up. It now uses the address and password you entered.",
+      "already_in_progress": "The setup of this charging station is already in progress.",
+      "reauth_successful": "The new password was saved.",
+      "unique_id_mismatch": "This address now belongs to a different charging station."
     },
     "error": {
-      "cannot_connect": "Could not connect to the charging station. Check the address and the password."
+      "cannot_connect": "Could not reach a P40 at this address. Check the address, and that Home Assistant can reach the wallbox on port 8443.",
+      "invalid_auth": "The wallbox rejected the password."
     },
     "step": {
       "migrate": {
-        "description": "{name} at {host} is set up in the old Keba integration. Submit to move it to this one. Its entities keep their IDs, settings and history.",
+        "description": "{name} is set up in the old Keba integration (version 4 or older of this repository). Submit to move its device and its {entities} entities to this integration and to remove the old entry. They keep their IDs, names, areas and history.\n\nTo start from scratch instead, close this dialog, remove the old entry and add the wallbox again.",
         "title": "Move {name} here"
+      },
+      "reauth_confirm": {
+        "data": {
+          "password": "Password"
+        },
+        "data_description": {
+          "password": "The password of the wallbox's local admin account."
+        },
+        "description": "The wallbox at {host} rejected the stored password. Enter the current one.",
+        "title": "Password of {name}"
       },
       "user": {
         "data": {
@@ -26,7 +40,10 @@
     "step": {
       "init": {
         "data": {
-          "rfid": "RFID tag for default authentication (optional)"
+          "rfid": "RFID tag (optional)"
+        },
+        "data_description": {
+          "rfid": "Sent when the lock is unlocked, to start charging with this tag. The wallbox must know the tag. Leave empty to start without one."
         }
       }
     }

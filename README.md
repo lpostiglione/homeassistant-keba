@@ -1,35 +1,66 @@
-# KEBA KeContact P40 for Home Assistant
+# KEBA P40 Wallbox for Home Assistant
 
 A custom integration for the **KEBA KeContact P40 and P40 Pro** wallboxes. It talks to the wallbox's local REST API. Nothing goes through the KEBA cloud.
 
-For the P30, P20 and other models that use the UDP interface, use Home Assistant's built-in Keba integration or [dannerph/homeassistant-keba](https://github.com/dannerph/homeassistant-keba).
-
 This is a community project and is not affiliated with KEBA.
+
+## Which KEBA integration to use
+
+- **P30, P20 and other models with the UDP interface:** Home Assistant's built-in Keba integration or [dannerph/homeassistant-keba](https://github.com/dannerph/homeassistant-keba).
+- **P40 and P40 Pro:** this integration, or [Rschmidt79/home-assistant-keba-p40](https://github.com/Rschmidt79/home-assistant-keba-p40). Both use the same local REST API and can be installed side by side, but only one should talk to a wallbox.
+
+What this one does that the other (as of its version 0.2.8) does not:
+
+- It sets the installation's "maximum available current", up to the wallbox's own limit. The other one limits the current through a charging profile, up to 16 A and only with a single wallbox.
+- It can restart the wallbox and, on socket models, unlock the socket.
+- It can start charging with an RFID tag.
+- It polls every 15 seconds instead of every 5.
+- It takes over P40 setups from version 4 of this repository.
+
+What the other one has and this one lacks: network discovery, certificate pinning, diagnostics, a pause button and an availability switch.
 
 ## What you get
 
 - Sensors for status, charging power, session and total energy, currents and voltages per phase, offered current, temperature and the current session
 - Binary sensors for plugged in, charging and session active
-- A number for the maximum charging current. It sets the installation's "maximum available current", the same setting the KEBA app changes
-- A lock to authorize and deauthorize charging. It reads unlocked while a charging session is open, also when the car has stopped drawing power
-- Buttons to refresh, to restart the wallbox and, on socket models, to unlock the socket
+- A number for the maximum charging current. It **writes** the installation's "maximum available current" to the wallbox, the same setting the KEBA app changes. The wallbox keeps it until it is changed again
+- A lock to authorize and deauthorize charging: unlocking starts a charging session, locking stops it. It reads unlocked while a session is open, also when the car has stopped drawing power. If authorization is switched off on the wallbox, it only shows whether a session is open
+- Buttons to refresh, to **restart the wallbox** and, on socket models, to unlock the socket
+
+Per-phase currents and voltages, session details and other diagnostic entities are disabled by default. Enable them on the device page.
+
+The RFID tag sensor is one of them. If you enable it, the ID of the card that started a session is stored in Home Assistant's history, where every user can read it.
 
 The integration polls every 15 seconds, backs off when the wallbox does not answer, and reuses its login. Polling a P40 harder than that is what makes its REST API answer HTTP 500 after a few days.
+
+## Tested hardware
+
+| Wallbox | Firmware | REST API | Tried |
+| --- | --- | --- | --- |
+| KC-P40-16EU0-C6S1AM00 (P40, 16 A, fixed cable) | 5.0.3 | 2.5.1 | All sensors, the lock without an RFID tag, and writing the current limit |
+
+Not tried on a wallbox yet: the restart button, the socket unlock button (needs a socket model), starting with an RFID tag, a P40 Pro, and an installation with several wallboxes. They follow KEBA's API description. Please [open an issue](https://github.com/lpostiglione/homeassistant-keba/issues) with your model and firmware if one of them does or does not work for you.
 
 ## Install
 
 Needs Home Assistant 2026.10 or newer.
 
-1. Open the Marketplace (HACS on older Home Assistant versions) and choose **Custom repositories**.
-2. Add `https://github.com/lpostiglione/homeassistant-keba` as an **Integration**.
-3. Download **KEBA KeContact P40** and restart Home Assistant.
+1. Open the Marketplace (HACS on older Home Assistant versions) and search for **KEBA P40 Wallbox**.
+2. Download it and restart Home Assistant.
+
+If the search does not find it, choose **Custom repositories** there first and add `https://github.com/lpostiglione/homeassistant-keba` as an **Integration**.
 
 To install by hand, copy `custom_components/keba_kecontact_p40` into your `config/custom_components` folder and restart.
 
 ## Set up
 
-1. Go to **Settings > Devices & services > Add integration** and pick **KEBA KeContact P40**.
+1. Go to **Settings > Devices & services > Add integration** and pick **KEBA P40 Wallbox**.
 2. Enter the wallbox's IP address and the password of its local `admin` account.
+
+- **IP address:** your router shows it. Give the wallbox a fixed address there. Home Assistant must reach the wallbox on HTTPS port 8443.
+- **Password:** it belongs to the wallbox's own `admin` account, not to your KEBA online account.
+- **New address or password:** add the wallbox again with the new values. The existing setup is updated and keeps its entities. If the wallbox rejects the stored password, Home Assistant asks for the new one.
+- **RFID tag (optional):** open **Configure** on the integration and enter a tag ID. Unlocking the lock then starts charging with that tag. The wallbox must know the tag, otherwise unlocking fails. Empty the field to start without a tag.
 
 ## Coming from version 4 of this repository
 
@@ -38,10 +69,22 @@ Up to version 4 this repository held a combined integration for the UDP models a
 If you use it with a P40:
 
 1. Update and restart Home Assistant.
-2. Go to **Settings > Devices & services > Add integration** and pick **KEBA KeContact P40**. It finds the wallbox you already set up and offers to move it. Submit.
-3. Delete the folder `config/custom_components/keba` if it is still there, and restart.
+2. Go to **Settings > Devices & services > Add integration** and pick **KEBA P40 Wallbox**. Enter the wallbox's IP address and password. It finds the wallbox in the old integration and asks whether to move it. Submit.
+3. If you had set an RFID tag, enter it again under **Configure**.
+4. Delete the folder `config/custom_components/keba` if it is still there, and restart.
 
-The move keeps your device and your entities with their IDs, names, areas and history, so dashboards and automations go on working. One thing changes: the `keba.*` services are gone. They never reached a P40. Use the charging current number and the lock instead.
+The move keeps your device and your entities with their IDs, names, areas and history, so dashboards and automations go on working, and it removes the old entry. To start from scratch instead, remove the old entry yourself and then add the wallbox.
+
+What changes for a P40:
+
+- The `keba.*` services are gone. They never reached a P40. Use the charging current number and the lock instead.
+- A command the wallbox refuses now raises an error, which stops an automation at that step. Before, it was ignored.
+- The charging current number shows the limit that is set, not the current offered at the moment.
+- Session energy keeps the last session's value until the next session starts.
+- Session start and end are timestamps.
+- A stored RFID tag is now really sent when unlocking, so a tag the wallbox does not know makes unlocking fail.
+- The sensors "RFID class" and "Cable plugged on charging station" are gone: a P40 has no value for them. "Output" and "Input" are now called "Input X1.1" and "Input X1.2", "X2 Phase Switch" is "Output X2" and "Cable locked" is "Permanent cable lock", which is what the wallbox reports there. Their entity IDs stay.
+- Values the wallbox does not report read unknown instead of 0 or off.
 
 A disabled wallbox is not moved. Enable it first, or set it up again.
 

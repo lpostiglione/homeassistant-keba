@@ -1,6 +1,6 @@
 {
   "domain": "keba_kecontact_p40",
-  "name": "KEBA KeContact P40",
+  "name": "KEBA P40 Wallbox",
   "categories": ["energy.ev_charging"],
   "codeowners": ["@lpostiglione"],
   "config_flow": true,
@@ -9,5 +9,5 @@
   "iot_class": "local_polling",
   "issue_tracker": "https://github.com/lpostiglione/homeassistant-keba/issues",
   "requirements": [],
-  "version": "5.1.0"
+  "version": "5.2.0"
 }

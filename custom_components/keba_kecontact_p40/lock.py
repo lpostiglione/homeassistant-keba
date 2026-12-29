@@ -46,9 +46,8 @@ class KebaLock(KebaBaseEntity, LockEntity):
 
     async def async_update(self) -> None:
         """Get latest cached states from the device."""
-        self._attr_is_locked = (
-            self._charging_station.get_value(self.entity_description.key) == 1
-        )
+        value = self._charging_station.get_value(self.entity_description.key)
+        self._attr_is_locked = None if value is None else value == 1
 
     async def async_lock(self, **kwargs: Any) -> None:
         """Lock charging station."""

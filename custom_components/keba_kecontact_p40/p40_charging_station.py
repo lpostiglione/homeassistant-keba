@@ -10,10 +10,10 @@ from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import HomeAssistantError
+from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
-from .p40_api import P40ApiClient, P40DeviceInfo, P40MeterInfo, P40SessionInfo
+from .p40_api import P40ApiClient, P40AuthError, P40DeviceInfo, P40MeterInfo, P40SessionInfo
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -32,6 +32,11 @@ SESSION_LOOKUPS = 3  # polls to look for a session the wallbox reports but does 
 def _scaled(value: float | None, divisor: int) -> float | None:
     """A raw wallbox value in its entity's unit. The wallbox sends null for what it cannot read."""
     return None if value is None else value / divisor
+
+
+def _flag(value: bool | None, on: int = 1, off: int = 0) -> int | None:
+    """A wallbox flag as its entity's number. One the wallbox leaves out stays unknown."""
+    return None if value is None else on if value else off
 
 
 def lmgmt_value(config: Any, key: str) -> int | None:
@@ -110,6 +115,9 @@ class P40ChargingStation:
         ok, reason = False, "no valid answer from the wallbox"
         try:
             ok = await self._update_state()
+        except P40AuthError as err:
+            # Asks for the new password; the coordinator stops polling until it is entered
+            raise ConfigEntryAuthFailed(str(err)) from err
         except Exception as err:  # noqa: BLE001 - any failure must still feed the backoff
             reason = repr(err)
         delay = next_poll_delay(self.coordinator.update_interval.total_seconds(), ok)
@@ -131,6 +139,7 @@ class P40ChargingStation:
     async def _update_state_locked(self) -> bool:
         state = await self._api.get_wallbox_state(self._serial_number)
         if not state:
+            self._last_state_key = None  # what it missed meanwhile: read the sessions again
             return False
         # A forced refresh (after our own actions) also re-reads sessions and the load management
         # config. It waits for a poll the wallbox answers, so a failed one cannot swallow it.
@@ -183,7 +192,7 @@ class P40ChargingStation:
         # Basic state
         self._state_cache["State"] = self._map_state(state.state)
         self._state_cache["State_details"] = self._map_state_details(state.state)
-        self._state_cache["Plug"] = 7 if state.vehicle_plugged else 0
+        self._state_cache["Plug"] = _flag(state.vehicle_plugged, on=7)
         
         # The limit the number entity sets: the installation's maximum available current (load
         # management). Unknown until read; the current offered right now is "Curr offered".
@@ -230,20 +239,18 @@ class P40ChargingStation:
             else None
         )
 
-        # Digital outputs and inputs (optional fields in P40 API)
-        self._state_cache["Output"] = 1 if state.x11active else 0
-        self._state_cache["Input"] = 1 if state.x12active else 0
+        # The switch contacts: inputs X1.1 and X1.2, output X2. The keys are older than these
+        # names and stay, because the entities' unique IDs are made from them.
+        self._state_cache["Output"] = _flag(state.x11active)
+        self._state_cache["Input"] = _flag(state.x12active)
+        self._state_cache["X2 phaseSwitch"] = _flag(state.x2active)
 
-        # X2 phase switch
-        self._state_cache["X2 phaseSwitch"] = 1 if state.x2active else 0
-
-        # Plug locked status
+        # The "permanently locked" setting of the socket, not whether a cable is locked now
         self._state_cache["Plug_locked"] = state.permanently_locked
 
         # Binary sensor states
         self._state_cache["State_on"] = state.state == "CHARGING"
         self._state_cache["Plug_EV"] = state.vehicle_plugged
-        self._state_cache["Plug_charging_station"] = state.vehicle_plugged
         self._state_cache["AuthON"] = state.authorization_enabled
 
         # P40-specific: Session active binary sensor
@@ -252,8 +259,11 @@ class P40ChargingStation:
         # Session info
         self._state_cache["Session ID"] = self._current_session.id if self._current_session else None
         self._state_cache["RFID tag"] = self._current_session.token_id if self._current_session else None
-        self._state_cache["RFID class"] = None  # Not available in P40 API
-        self._state_cache["E start"] = self._current_session.starting_meter_value / 1000000 if self._current_session else None  # Convert mWh to kWh
+        self._state_cache["E start"] = (
+            _scaled(self._current_session.starting_meter_value, 1000000)  # mWh to kWh
+            if self._current_session
+            else None
+        )
         # Convert timestamps from milliseconds to datetime objects (truncate to seconds)
         if self._current_session and self._current_session.start_date:
             self._state_cache["started"] = datetime.fromtimestamp(
@@ -274,9 +284,10 @@ class P40ChargingStation:
         if self._current_session or state.session_active:
             # Unknown without a meter reading or while the session is not listed yet: neither
             # the session record (as old as its last lookup) nor the last session's energy fits
+            start = self._current_session and self._current_session.starting_meter_value
             self._state_cache["E pres"] = (
-                (meter.meter_value - self._current_session.starting_meter_value) / 1000000
-                if self._current_session and meter.meter_value is not None
+                (meter.meter_value - start) / 1000000
+                if self._current_session and None not in (meter.meter_value, start)
                 else None
             )
         elif self._last_completed_session:
@@ -285,7 +296,7 @@ class P40ChargingStation:
                 self._last_completed_session.energy_consumed, 1000000
             )
         else:
-            self._state_cache["E pres"] = 0
+            self._state_cache["E pres"] = None  # no session known (yet)
 
         _LOGGER.debug(
             "Session state cache: Session ID=%s, started=%s, ended=%s, reason=%s, E pres=%s",
@@ -301,7 +312,7 @@ class P40ChargingStation:
         # So we invert session_active: if session is active, we're authorized (Authreq=0).
         # That holds for a BLOCKED session too (open and authorized, the car draws no power);
         # stopping from outside closes the session (termination reason REMOTE), so it reads locked.
-        self._state_cache["Authreq"] = 0 if state.session_active else 1
+        self._state_cache["Authreq"] = _flag(state.session_active, on=0, off=1)
         # Also store the actual authorization_enabled setting
         self._state_cache["AuthON"] = state.authorization_enabled
 
@@ -318,8 +329,9 @@ class P40ChargingStation:
         self._state_cache["Firmware Version"] = state.firmware_version
         return True
 
-    def _map_state(self, p40_state: str) -> int:
-        """Map P40 state to legacy state codes."""
+    def _map_state(self, p40_state: str) -> int | None:
+        """Map P40 state to legacy state codes. None for a state that has none (an error
+        state must not read as 0, idle)."""
         state_mapping = {
             "IDLE": 0,
             "READY_FOR_CHARGING": 1,
@@ -329,7 +341,7 @@ class P40ChargingStation:
             "UNAVAILABLE": 254,
             "OFFLINE": 254,
         }
-        return state_mapping.get(p40_state, 0)
+        return state_mapping.get(p40_state)
 
     def _map_state_details(self, p40_state: str) -> str:
         """Map P40 state to human-readable string."""
@@ -392,6 +404,8 @@ class P40ChargingStation:
     async def request_data(self) -> None:
         """Request updated data from the charging station."""
         await self._refresh(force=True)
+        if not self.coordinator.last_update_success:
+            raise HomeAssistantError("The wallbox did not answer")
 
     async def set_current_max_permanent(self, current: float) -> None:
         """Set maximum available current permanently."""

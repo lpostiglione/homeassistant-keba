@@ -29,16 +29,11 @@ SENSOR_TYPES = [
         device_class=BinarySensorDeviceClass.POWER,
     ),
     # optional
-    BinarySensorEntityDescription(
-        key="Plug_charging_station",
-        name="Cable plugged on charging station",
-        device_class=BinarySensorDeviceClass.PLUG,
-        entity_registry_enabled_default=False,
-    ),
+    # No lock device class: with it, on would read "unlocked"
     BinarySensorEntityDescription(
         key="Plug_locked",
-        name="Cable locked",
-        device_class=BinarySensorDeviceClass.LOCK,
+        name="Permanent cable lock",
+        icon="mdi:lock",
         entity_registry_enabled_default=False,
     ),
     BinarySensorEntityDescription(
@@ -55,7 +50,7 @@ SENSOR_TYPES = [
     ),
     BinarySensorEntityDescription(
         key="X2 phaseSwitch",
-        name="X2 Phase Switch",
+        name="Output X2",
         entity_registry_enabled_default=False,
         entity_category=EntityCategory.DIAGNOSTIC,
     ),

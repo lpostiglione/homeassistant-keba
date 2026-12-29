@@ -1,6 +1,6 @@
 """Tests for the P40 integration: polling/auth load on the wallbox, config flow, takeover.
 
-Needs: pytest-homeassistant-custom-component.
+Needs: pytest-homeassistant (not next to pytest-homeassistant-custom-component).
 """
 
 import asyncio
@@ -327,7 +327,7 @@ async def test_close_logs_out_with_refresh_token(aioclient_mock):
     assert client._access_token is None and client._refresh_token is None
 
 
-# --- coordinator (needs pytest-homeassistant-custom-component for the `hass` fixture) ---
+# --- coordinator (needs pytest-homeassistant for the `hass` fixture) ---
 
 class FakeApi:
     """Stand-in for P40ApiClient: scripted wallbox answers, counts calls."""

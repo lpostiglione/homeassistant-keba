@@ -108,6 +108,8 @@ pip install pytest-homeassistant
 pytest
 ```
 
+Use a fresh environment, or run `pip uninstall pytest-homeassistant-custom-component` first: the two packages provide the same fixtures and do not work side by side.
+
 ## Credits and license
 
 Grew out of [dannerph/homeassistant-keba](https://github.com/dannerph/homeassistant-keba) by Philipp Danner. Licensed under [Apache 2.0](LICENSE).

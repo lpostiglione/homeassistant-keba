@@ -39,7 +39,7 @@ class P40DeviceInfo:
     sw_version: str = ""  # of the REST API
     webconfigurl: str = ""
     hw_version: str | None = None  # the product's revision
-    mac_addresses: tuple[str, ...] = ()  # of the interfaces it is on the network with
+    mac_addresses: tuple[str, ...] = ()  # of its network interfaces
 
     @property
     def model_name(self) -> str:
@@ -52,7 +52,9 @@ class P40DeviceInfo:
         if len(parts) < 4 or parts[:2] != ["KC", "P40"]:
             return self.model
         current = re.match(r"(16|32)\D", parts[2])
-        connector = "cable" if parts[3][:1] in "CPTN" else "socket" if parts[3][:1] in "SR" else ""
+        connector = (dict.fromkeys("CPTN", "cable") | dict.fromkeys("SR", "socket")).get(
+            parts[3][:1]
+        )
         return ", ".join(
             filter(None, ["KeContact P40", current and f"{current[1]} A", connector])
         )
@@ -73,25 +75,22 @@ def config_value(answer: Any, key: str) -> str | None:
 
 
 def network_macs(answer: Any) -> tuple[str, ...]:
-    """The MAC addresses of the interfaces the wallbox is on a network with: up, with an
-    IPv4 address, not the loopback. From its answer {"data": [{"macAddr": ...}, ...]}."""
+    """The MAC addresses of the wallbox's network interfaces, in use or not: each is its
+    own, whichever it is reached by. From its answer {"data": [{"macAddr": ...}, ...]};
+    the loopback has none (all zeros)."""
     interfaces = answer.get("data") if isinstance(answer, dict) else None
-    found = []
-    for interface in interfaces if isinstance(interfaces, list) else []:
-        if not isinstance(interface, dict):
-            continue
-        state = str(interface.get("state") or "").split(",")
-        mac = interface.get("macAddr")
-        if (
-            "UP" in state
-            and "LOOPBACK" not in state
-            and interface.get("ipv4Addr")
-            and isinstance(mac, str)
-            and re.fullmatch(r"(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}", mac)
-            and mac != "00:00:00:00:00:00"
-        ):
-            found.append(mac.lower())
-    return tuple(found)
+    macs = (
+        interface.get("macAddr")
+        for interface in (interfaces if isinstance(interfaces, list) else [])
+        if isinstance(interface, dict)
+    )
+    return tuple(
+        mac.lower()
+        for mac in macs
+        if isinstance(mac, str)
+        and re.fullmatch(r"(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}", mac)
+        and mac != "00:00:00:00:00:00"
+    )
 
 
 @dataclass

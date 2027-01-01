@@ -5,7 +5,7 @@ from __future__ import annotations
 from homeassistant.helpers.device_registry import CONNECTION_NETWORK_MAC, DeviceInfo
 from homeassistant.helpers.entity import Entity, EntityDescription
 
-from .const import DOMAIN
+from .const import DOMAIN, bare
 from .p40_charging_station import P40ChargingStation
 
 
@@ -35,7 +35,7 @@ class KebaBaseEntity(Entity):
             model=cs_info.model_name,  # in words; the product key is the model ID
             model_id=cs_info.model if cs_info.model_name != cs_info.model else None,
             name=f"{cs_info.manufacturer} P40",
-            serial_number=cs_info.device_id,
+            serial_number=bare(cs_info.device_id),  # an old entry's ID keeps its quotes
             hw_version=cs_info.hw_version,
             connections={(CONNECTION_NETWORK_MAC, mac) for mac in cs_info.mac_addresses},
             # The software package, as the KEBA app shows it; the REST API version and the

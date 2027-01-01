@@ -191,22 +191,47 @@ KEY = "KC-P40-16EU0-C6S1AM00-LS1R1101BL0-BK00"
 @pytest.mark.parametrize(
     ("model", "words"),
     [
-        # keys and names as KEBA's product overviews pair them
-        (KEY, "KeContact P40 (11 kW, cable)"),
-        ("KC-P40-16EU0-C6S1AE00-LS1R1101BL0-WH00", "KeContact P40 (11 kW, cable)"),
-        ("KC-P40-32EU0-C613AM00-LS1R1101BL0-WH00", "KeContact P40 (7.4 kW, cable)"),  # 32 A, no Pro
-        ("KC-P40-32EU0-C613AMP0-LS1R1111BL0-BK00", "KeContact P40 Pro (7.4 kW, cable)"),
-        ("KC-P40-32EU0-C6S3ALP0-LS1R1101BL0-BK00", "KeContact P40 Pro (22 kW, cable)"),
-        ("KC-P40-32EU0-C633ALP0-LS1R1111BL0-CL00", "KeContact P40 Pro (22 kW, cable)"),
+        # keys and descriptions as KEBA's product overviews pair them
+        (KEY, "KeContact P40 Black (11kW-3phase | cable 6m | BLE-WLAN | RFID | MID)"),
+        (
+            "KC-P40-16EU0-C6S1AE00-LS1R1101BL0-WH00",
+            "KeContact P40 White (11kW-3phase | cable 6m | BLE-WLAN | RFID)",
+        ),
+        (  # 32 A, and no Pro
+            "KC-P40-32EU0-C613AM00-LS1R1101BL0-WH00",
+            "KeContact P40 White (7.4kW-1phase | cable 6m | BLE-WLAN | RFID | MID)",
+        ),
+        (
+            "KC-P40-32EU0-C613AMP0-LS1R1111BL0-BK00",
+            "KeContact P40 Pro Black (7.4kW-1phase | cable 6m | BLE-WLAN-LTE | RFID-15118 | MID)",
+        ),
+        (
+            "KC-P40-32EU0-C6S3ALP0-LS1R1101BL0-WH00",
+            "KeContact P40 Pro White (22kW-3phase | cable 6m | BLE-WLAN | RFID-15118 | MessEV)",
+        ),
         # as shops list them: 16 A models with the PLC module are sold as a P40
-        ("KC-P40-16EU0-S0S3AMP0-LS1R1101BL0-BK00", "KeContact P40 (11 kW, socket)"),
-        ("KC-P40-16EU0-C6S1AMP0-LS1R1101BL0-WH00", "KeContact P40 (11 kW, cable)"),
-        ("KC-P40-32EU0-S0S3ALP0-LS1R1111BL0-BK00", "KeContact P40 Pro (22 kW, socket)"),
-        # the company car edition: three phases without switching, no touch button
-        ("KC-P40-16EU0-C631ALP0-LS1R11010L0-WHCC", "KeContact P40 (11 kW, cable)"),
-        ("KC-P40-32EU0-R0", "KeContact P40 (socket)"),  # cut short: what is there is read
+        (
+            "KC-P40-16EU0-S0S3AEP0-LS1R1101BL0-WH00",
+            "KeContact P40 White (11kW-3phase | socket | BLE-WLAN | RFID-15118)",
+        ),
+        (
+            "KC-P40-32EU0-S0S3ALP0-LS1R1111BL0-BK00",
+            "KeContact P40 Pro Black (22kW-3phase | socket | BLE-WLAN-LTE | RFID-15118 | MessEV)",
+        ),
+        (  # the company car edition: three phases without switching, no touch button
+            "KC-P40-16EU0-C631ALP0-LS1R11010L0-WHCC",
+            "KeContact P40 White Dienstwagen (11kW-3phase | cable 6m | BLE-WLAN | RFID-15118 | MessEV)",
+        ),
+        # the key of KEBA's Modbus guide: a colour code the overviews do not name
+        (
+            "KC-P40-32EU0-C633ALP0-LS1R1111BL0-CL00",
+            "KeContact P40 Pro (22kW-3phase | cable 6m | BLE-WLAN-LTE | RFID-15118 | MessEV)",
+        ),
+        # cut short, or with values KEBA's table does not name: what is there is read
+        ("KC-P40-32EU0-R0", "KeContact P40 (socket)"),
+        ("KC-P40-16EU0-N0S1", "KeContact P40 (11kW-3phase | cable)"),  # no cable attached
         ("KC-P40-16EU0-", "KeContact P40"),
-        ("KC-P40-20EU0-X6X3ALP0", "KeContact P40"),  # values KEBA's table does not name
+        ("KC-P40-20EU0-X9X3AXP0-0000000-ZZ", "KeContact P40"),
         ("KC-P30-16EU0-C6", "KC-P30-16EU0-C6"),  # another family: as it is
         ("KEBA P40", "KEBA P40"),
         ("", ""),
@@ -1276,7 +1301,7 @@ async def test_the_device_entry_names_the_model_in_words_and_keeps_the_key_as_it
     )
     info = entities[0].device_info
     assert (info.name, info.model, info.model_id) == (
-        "KEBA P40", "KeContact P40 (11 kW, cable)", KEY,
+        "KEBA P40", "KeContact P40 Black (11kW-3phase | cable 6m | BLE-WLAN | RFID | MID)", KEY,
     )
     assert (info.serial_number, info.hw_version) == ("1", "07")
     assert info.connections == {(dr.CONNECTION_NETWORK_MAC, "00:60:b5:00:00:01")}

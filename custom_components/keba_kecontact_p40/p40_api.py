@@ -43,26 +43,46 @@ class P40DeviceInfo:
 
     @property
     def model_name(self) -> str:
-        """The model in words, e.g. "KeContact P40 (11 kW, cable)".
+        """The model as KEBA's catalogue describes it, e.g.
+        "KeContact P40 Black (11kW-3phase | cable 6m | BLE-WLAN | RFID | MID)".
 
         Read from the product key by the table in KEBA's technical data, checked against
-        the keys and names in KEBA's product overviews: nominal current and phases give
-        the power, the connector is a cable or a socket, and a Pro is a 32 A wallbox with
-        the PLC module. Any other key stays as it is.
+        the keys and descriptions in KEBA's product overviews. A part the key does not give
+        is left out; a key of another family stays as it is.
         """
-        parts = self.model.split("-")
-        if len(parts) < 4 or parts[:2] != ["KC", "P40"]:
+        blocks = self.model.split("-")
+        if len(blocks) < 4 or blocks[:2] != ["KC", "P40"]:
             return self.model
-        amperes = re.match(r"(16|32)\D", parts[2])
-        # positions of the third block: connector, cable, phases, ..., PLC as the seventh
-        connector, phases, plc = parts[3][:1], parts[3][2:3], parts[3][6:7]
-        power = amperes and {
-            ("16", "1"): "3.7 kW", ("16", "3"): "11 kW", ("32", "1"): "7.4 kW", ("32", "3"): "22 kW",
-        }.get((amperes[1], "3" if phases == "S" else phases))  # S: three phases, switchable
-        plug = (dict.fromkeys("CPTN", "cable") | dict.fromkeys("SR", "socket")).get(connector)
-        name = "KeContact P40 Pro" if amperes and amperes[1] == "32" and plc == "P" else "KeContact P40"
-        details = ", ".join(filter(None, [power, plug]))
-        return f"{name} ({details})" if details else name
+        # Each character is one position of KEBA's table: "C6S1AM00" is connector, cable,
+        # phases, maximum current, RCD, meter, PLC; "LS1R1101BL0" is LAN, serial, I/O, RFID,
+        # Bluetooth, WLAN, LTE, ...; "BK00" is the cover's colour and the customer's options
+        amperes = (re.match(r"(16|32)\D", blocks[2]) or [None, None])[1]
+        body, radio, cover = (block.ljust(11) for block in (blocks + ["", ""])[3:6])
+        phases = {"1": "1", "3": "3", "S": "3"}.get(body[2])  # S: three, switchable to one
+        power = {("16", "1"): "3.7", ("16", "3"): "11", ("32", "1"): "7.4", ("32", "3"): "22"}.get(
+            (amperes, phases)
+        )
+        plc = body[6] == "P"
+        name = [
+            # a 16 A wallbox with the PLC module is sold as a P40, a 32 A one without it too
+            "KeContact P40 Pro" if amperes == "32" and plc else "KeContact P40",
+            {"WH": "White", "BK": "Black"}.get(cover[:2]),
+            "Dienstwagen" if cover[2:4] == "CC" else None,  # the company car edition
+        ]
+        features = [
+            power and f"{power}kW-{phases}phase",
+            f"cable {body[1]}m" if body[0] in "CPT" and body[1] in "46"
+            else "cable" if body[0] in "CPTN"
+            else "socket" if body[0] in "SR"
+            else None,
+            "-".join(
+                word for word, at in (("BLE", 4), ("WLAN", 5), ("LTE", 6)) if radio[at] == "1"
+            ),
+            ("RFID-15118" if plc else "RFID") if radio[3] == "R" else None,
+            {"M": "MID", "L": "MessEV"}.get(body[5]),  # the uncalibrated one is not named
+        ]
+        features = " | ".join(filter(None, features))
+        return " ".join(filter(None, name)) + (f" ({features})" if features else "")
 
 
 def config_value(answer: Any, key: str) -> str | None:

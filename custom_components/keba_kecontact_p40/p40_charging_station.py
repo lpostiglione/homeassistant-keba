@@ -247,11 +247,11 @@ class P40ChargingStation:
         try:
             ok = await self._update_state()
         except P40AuthError as err:
-            # Asks for the new password; the coordinator stops polling until it is entered
-            if self._update_watch_until:
-                # No poll will end the watch: the update entity is as unavailable as the rest
-                self._end_watch()
-                self.coordinator.async_update_listeners()
+            # Asks for the new password; the coordinator stops polling until it is entered.
+            # No poll follows that could tell the entities, and after failed polls they are
+            # not told of one more: an update shown in progress through a restart ends here.
+            self._end_watch()
+            self.coordinator.async_update_listeners()
             raise ConfigEntryAuthFailed(str(err)) from err
         except Exception as err:  # noqa: BLE001 - any failure must still feed the backoff
             reason = repr(err)

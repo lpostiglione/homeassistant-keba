@@ -191,11 +191,14 @@ KEY = "KC-P40-16EU0-C6S1AM00-LS1R1101BL0-BK00"
 @pytest.mark.parametrize(
     ("model", "words"),
     [
-        (KEY, "KeContact P40, 16 A, cable"),
-        ("KC-P40-32EU0-S0S1AM00-LS1R1101BL0-BK00", "KeContact P40, 32 A, socket"),
-        ("KC-P40-32EU0-R0", "KeContact P40, 32 A, socket"),
+        (KEY, "KeContact P40 (16 A, cable)"),
+        ("KC-P40-32EU0-S0S1AM00-LS1R1101BL0-BK00", "KeContact P40 (32 A, socket)"),
+        ("KC-P40-32EU0-R0", "KeContact P40 (32 A, socket)"),
+        # the key of KEBA's Modbus guide: with the PLC module, which only the Pro has
+        ("KC-P40-32EU0-C633ALP0-LS1R1111BL0-CL00", "KeContact P40 Pro (32 A, cable)"),
+        ("KC-P40-20EU0-X633ALP0", "KeContact P40 Pro"),
         ("KC-P40-20EU0-X6S1", "KeContact P40"),  # parts KEBA's key table does not name
-        ("KC-P40-16EU0-", "KeContact P40, 16 A"),  # cut short: no connector to read
+        ("KC-P40-16EU0-", "KeContact P40 (16 A)"),  # cut short: no connector to read
         ("KC-P30-16EU0-C6", "KC-P30-16EU0-C6"),  # another family: as it is
         ("KEBA P40", "KEBA P40"),
         ("", ""),
@@ -1227,9 +1230,13 @@ async def test_a_wallbox_that_stays_away_after_an_update_is_away_and_not_updatin
     await cs.close()
 
 
-async def test_an_update_is_not_shown_in_progress_once_the_wallbox_rejects_the_login(hass):
+# rejected when it asks for the state, or only when it reads the version after the update
+@pytest.mark.parametrize("state_read", [api.P40AuthError("rejected"), None])
+async def test_an_update_is_not_shown_in_progress_once_the_wallbox_rejects_the_login(
+    hass, state_read
+):
     fake = FakeApi()
-    fake.states = [_state(), _state(), None, api.P40AuthError("rejected")]
+    fake.states = [_state(), _state(), None, state_read or _state()]
     fake.offer = OFFER
     cs, firmware = await _firmware(hass, fake)
     heard = MagicMock()
@@ -1237,6 +1244,9 @@ async def test_an_update_is_not_shown_in_progress_once_the_wallbox_rejects_the_l
     await firmware.async_install(None, False)
     await cs.coordinator.async_refresh()
     assert firmware.available  # away: the restart
+    if not state_read:
+        cs._update_watch_until -= station.UPDATE_GRACE  # back, and the update has ended
+        fake.package_version = AsyncMock(side_effect=api.P40AuthError("rejected"))
     heard.reset_mock()
     with pytest.raises(ConfigEntryAuthFailed):  # asks for the password: no further poll follows
         await cs._async_update_data()
@@ -1258,7 +1268,7 @@ async def test_the_device_entry_names_the_model_in_words_and_keeps_the_key_as_it
     )
     info = entities[0].device_info
     assert (info.name, info.model, info.model_id) == (
-        "KEBA P40", "KeContact P40, 16 A, cable", KEY,
+        "KEBA P40", "KeContact P40 (16 A, cable)", KEY,
     )
     assert (info.serial_number, info.hw_version) == ("1", "07")
     assert info.connections == {(dr.CONNECTION_NETWORK_MAC, "00:60:b5:00:00:01")}

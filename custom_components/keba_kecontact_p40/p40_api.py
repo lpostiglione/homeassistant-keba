@@ -43,10 +43,11 @@ class P40DeviceInfo:
 
     @property
     def model_name(self) -> str:
-        """The model in words, e.g. "KeContact P40, 16 A, cable".
+        """The model in words, e.g. "KeContact P40 (16 A, cable)".
 
-        Only what KEBA documents of the product key is read from it: the family, the
-        device current and whether it has a cable or a socket. Any other key stays as it is.
+        Read from the product key as KEBA's technical data describe it: the nominal
+        current, the connector (a cable, or a socket by the Modbus guide) and the PLC
+        module, which only the P40 Pro has. Any other key stays as it is.
         """
         parts = self.model.split("-")
         if len(parts) < 4 or parts[:2] != ["KC", "P40"]:
@@ -55,9 +56,9 @@ class P40DeviceInfo:
         connector = (dict.fromkeys("CPTN", "cable") | dict.fromkeys("SR", "socket")).get(
             parts[3][:1]
         )
-        return ", ".join(
-            filter(None, ["KeContact P40", current and f"{current[1]} A", connector])
-        )
+        name = "KeContact P40 Pro" if parts[3][6:7] == "P" else "KeContact P40"
+        details = ", ".join(filter(None, [current and f"{current[1]} A", connector]))
+        return f"{name} ({details})" if details else name
 
 
 def config_value(answer: Any, key: str) -> str | None:

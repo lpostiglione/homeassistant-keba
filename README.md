@@ -14,7 +14,7 @@ What this one does that the other (as of its version 0.2.8) does not:
 - It shows the firmware updates KEBA offers and can install them, as the KEBA app does.
 - It sets the installation's "maximum available current", up to the wallbox's own limit. The other one limits the current through a charging profile, up to 16 A and only with a single wallbox.
 - It takes the charging limit as a power in kW too, as the KEBA app does.
-- Its controls are on from the start. The other one's start, stop, availability and current limit controls are switched off until you enable them.
+- Its start and stop buttons, the "In service" switch and the power limit are on from the start (the limit in A and the lock are not). The other one's start, stop, availability and current limit controls are switched off until you enable them.
 - It can restart the wallbox and, on socket models, unlock the socket.
 - It can start charging with an RFID tag.
 - It polls every 15 seconds instead of every 5.

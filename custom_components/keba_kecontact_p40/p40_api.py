@@ -356,24 +356,28 @@ class P40ApiClient:
             _LOGGER.warning("Error during request to /serialnumber: %s", err)
         return None
 
-    async def get_device_info(self) -> P40DeviceInfo | None:
-        """Get device information."""
-        serial_number = await self.reported_serial()
-        session = self._session
-
-        # Get version info - Note: /version returns a JSON string (e.g., "2.3.0-SNAPSHOT")
+    async def api_version(self) -> str:
+        """The version of the REST API, e.g. "2.5.1"; "" when the wallbox does not say."""
         version = ""
         try:
             async with asyncio.timeout(API_TIMEOUT):
-                async with session.get(f"{self._base_url}/version", ssl=self._ssl, allow_redirects=False) as response:
+                async with self._session.get(
+                    f"{self._base_url}/version", ssl=self._ssl, allow_redirects=False
+                ) as response:
                     if response.status == 200:
-                        version = await response.json()  # Returns a JSON string
+                        version = await response.json()  # a JSON string
                     else:
                         _LOGGER.warning(
                             "Request to /version failed with status %s", response.status
                         )
         except (asyncio.TimeoutError, aiohttp.ClientError, ValueError) as err:
             _LOGGER.warning("Error during request to /version: %s", err)
+        return version if isinstance(version, str) else ""
+
+    async def get_device_info(self) -> P40DeviceInfo | None:
+        """Get device information."""
+        serial_number = await self.reported_serial()
+        version = await self.api_version()
 
         # The host's wallbox, from a request that needs the login: its model, and its serial
         # number where /serialnumber gave none. Without it this is no usable connection.

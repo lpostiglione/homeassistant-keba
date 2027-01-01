@@ -350,6 +350,11 @@ class FakeApi:
         self.package_reads = getattr(self, "package_reads", 0) + 1
         return self.package
 
+    rest_api = "2.5.1"
+
+    async def api_version(self):
+        return self.rest_api
+
     async def check_update(self, language="en"):
         self.commands.append(("check", language))
         await asyncio.sleep(0)  # the portal takes its time: other calls run meanwhile
@@ -1090,18 +1095,24 @@ async def test_install_is_refused_in_a_session_without_an_offer_and_by_the_wallb
     fake = FakeApi()
     # the poll saw no session; what counts is what the wallbox says right before the request,
     # after the portal has answered: a session that started since, no word on it, no answer
-    fake.states = [
-        _state(), _state("CHARGING", session_active=True), _state(session_active=None), None,
-    ] + [_state()] * 8
+    # ... and anything in that field that is not a plain yes or no
+    not_said = [None, 0, "", [], {}, 1, "false"]
+    fake.states = (
+        [_state(), _state("CHARGING", session_active=True)]
+        + [_state(session_active=value) for value in not_said]
+        + [None]
+        + [_state()] * 8
+    )
     fake.offer = OFFER
     cs, firmware = await _firmware(hass, fake)
     cs._next_update_check = 0.0
     await cs.coordinator.async_refresh()
     fake.commands.clear()
-    for refusal in ("is open, and the update restarts", "did not say", "did not say"):
+    refusals = ["is open, and the update restarts"] + ["did not say"] * (len(not_said) + 1)
+    for refusal in refusals:
         with pytest.raises(HomeAssistantError, match=refusal):
             await firmware.async_install(None, False)
-    assert [c[0] for c in fake.commands] == ["check"] * 3  # no update was requested
+    assert [c[0] for c in fake.commands] == ["check"] * len(refusals)  # no update requested
     fake.commands.clear()
     fake.offer = None
     with pytest.raises(HomeAssistantError, match="could not ask"):
@@ -1144,6 +1155,7 @@ async def test_package_version_is_read_from_the_config_answer(aioclient_mock, an
         (None, "IDLE", "No error", {}),  # the wallbox sends no code while it is healthy
         ("0", "CHARGING", "No error", {}),
         (None, "UNRECOVERABLE_ERROR", "Unknown error", {}),  # an error state without a code
+        ("0", "DEGRADED", "Unknown error", {}),  # "has some error", says KEBA's description
         (
             "855638018", "UNRECOVERABLE_ERROR", "Ground failure",
             {"code": 855638018, "hex": "0x33000002", "location": "safety",
@@ -1207,9 +1219,9 @@ async def test_error_and_firmware_sensors_show_what_the_wallbox_reports(hass):
 
 async def test_device_firmware_follows_the_package_after_the_wallbox_was_away(hass):
     fake = FakeApi()
-    fake.states = [_state(), _state(), None, _state(), _state(), None, _state(), _state()]
+    fake.states = [_state(), _state(), None, _state(), _state(), None] + [_state()] * 4
     cs = _station(hass, fake)
-    cs._device_info = api.P40DeviceInfo(device_id="1")
+    cs._device_info = api.P40DeviceInfo(device_id="1", sw_version="2.5.1")
     registry = dr.async_get(hass)
     device = registry.async_get_or_create(
         config_entry_id=cs.coordinator.config_entry.entry_id,
@@ -1223,11 +1235,17 @@ async def test_device_firmware_follows_the_package_after_the_wallbox_was_away(ha
         return registry.async_get(device.id).sw_version, fake.package_reads
 
     assert await after(2) == ("1.5.4", 1)  # read once, not with every poll
-    fake.package = "1.6.0"  # updated from the KEBA app: the wallbox restarts
+    fake.package, fake.rest_api = "1.6.0", "2.6.0"  # updated from the KEBA app: it restarts
     assert await after(1) == ("1.5.4", 1)
     assert await after(2) == ("1.6.0", 2)
-    fake.package = None  # it does not say: the last answer stays, and it is not asked again
+    assert cs.get_value("REST API version") == "2.6.0"
+    fake.package = None  # it does not say: the last answer stays
     assert await after(3) == ("1.6.0", 3)
+    # it is asked again in an hour, not with every poll
+    wait = cs._versions_due - station.time.monotonic()
+    assert station.UPDATE_RETRY - 60 < wait <= station.UPDATE_RETRY
+    fake.package, cs._versions_due = "1.6.1", 0.0  # the hour is over
+    assert await after(2) == ("1.6.1", 4)
     await cs.close()
 
 

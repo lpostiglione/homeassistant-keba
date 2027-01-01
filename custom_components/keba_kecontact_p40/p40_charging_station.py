@@ -76,7 +76,8 @@ ERROR_NAMES = {  # by (location, specific code)
     (3, 4): "High temperature",
     (3, 5): "EV communication error",
 }
-ERROR_STATES = ("RECOVER_FROM_ERROR", "UNRECOVERABLE_ERROR")
+# DEGRADED is, in KEBA's API description, "The wallbox has some error (see the errorCode)"
+ERROR_STATES = ("RECOVER_FROM_ERROR", "UNRECOVERABLE_ERROR", "DEGRADED")
 
 
 def decode_error(raw: Any, state: str | None) -> tuple[str, dict[str, Any]]:
@@ -185,7 +186,9 @@ class P40ChargingStation:
         self._next_update_check = time.monotonic() + UPDATE_FIRST_CHECK
         self._language = hass.config.language if hass.config.language in ("fr", "de") else "en"
         self._package_version: str | None = None
-        self._reread_package = True  # at the start and after a failed poll: a restart
+        # When the versions are read next (monotonic): at the start and after a failed poll,
+        # as a restart may have changed them; math.inf while they are known
+        self._versions_due = 0.0
         self._update_offer: dict | None = None  # {} = the portal offers none, None = not known
         self._update_status: str | None = None  # of an update we requested, while we watch it
         self._update_percent: int | None = None
@@ -237,11 +240,16 @@ class P40ChargingStation:
         state = await self._api.get_wallbox_state(self._serial_number)
         if not state:
             self._last_state_key = None  # what it missed meanwhile: read the sessions again
-            self._reread_package = True
+            self._versions_due = 0.0
             return False
-        if self._reread_package:  # it may be back from an update made in the KEBA app
-            self._reread_package = False  # one request: no answer is not asked for again
-            self._set_package(await self._api.package_version())
+        if (now := time.monotonic()) >= self._versions_due:
+            # it may be back from an update made in the KEBA app
+            package, rest_api = await self._api.package_version(), await self._api.api_version()
+            self._set_package(package)
+            if rest_api and self._device_info:
+                self._device_info.sw_version = rest_api
+            # No answer: again in an hour, not with every poll (the wallbox logs each request)
+            self._versions_due = math.inf if package and rest_api else now + UPDATE_RETRY
         # A forced refresh (after our own actions) also re-reads sessions and the load management
         # config. It waits for a poll the wallbox answers, so a failed one cannot swallow it.
         force, self._force_refresh = self._force_refresh, False
@@ -664,7 +672,9 @@ class P40ChargingStation:
             # Asked last, right before the request, and not taken from the last poll: only an
             # explicit "no session" will do
             state = await self._send(self._api.get_wallbox_state(self._serial_number))
-            if state is None or state.session_active is None:
+            # Only a plain "no" lets the update through: anything else the wallbox sends
+            # in that field, or no answer, is not one
+            if state is None or not isinstance(state.session_active, bool):
                 raise HomeAssistantError(
                     "The wallbox did not say whether a charging session is open"
                 )

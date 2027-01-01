@@ -35,9 +35,63 @@ class P40DeviceInfo:
 
     device_id: str
     manufacturer: str = "KEBA"
-    model: str = ""
-    sw_version: str = ""
+    model: str = ""  # the product key, e.g. KC-P40-16EU0-C6S1AM00-LS1R1101BL0-BK00
+    sw_version: str = ""  # of the REST API
     webconfigurl: str = ""
+    hw_version: str | None = None  # the product's revision
+    mac_addresses: tuple[str, ...] = ()  # of the interfaces it is on the network with
+
+    @property
+    def model_name(self) -> str:
+        """The model in words, e.g. "KeContact P40, 16 A, cable".
+
+        Only what KEBA documents of the product key is read from it: the family, the
+        device current and whether it has a cable or a socket. Any other key stays as it is.
+        """
+        parts = self.model.split("-")
+        if len(parts) < 4 or parts[:2] != ["KC", "P40"]:
+            return self.model
+        current = re.match(r"(16|32)\D", parts[2])
+        connector = "cable" if parts[3][:1] in "CPTN" else "socket" if parts[3][:1] in "SR" else ""
+        return ", ".join(
+            filter(None, ["KeContact P40", current and f"{current[1]} A", connector])
+        )
+
+
+def config_value(answer: Any, key: str) -> str | None:
+    """One value of a config answer, {"configs": [{"key": ..., "value": ...}]}, as text."""
+    pairs = answer.get("configs") if isinstance(answer, dict) else None
+    value = next(
+        (
+            pair.get("value")
+            for pair in (pairs if isinstance(pairs, list) else [])
+            if isinstance(pair, dict) and pair.get("key") == key
+        ),
+        None,
+    )
+    return value.strip() if isinstance(value, str) and value.strip() else None
+
+
+def network_macs(answer: Any) -> tuple[str, ...]:
+    """The MAC addresses of the interfaces the wallbox is on a network with: up, with an
+    IPv4 address, not the loopback. From its answer {"data": [{"macAddr": ...}, ...]}."""
+    interfaces = answer.get("data") if isinstance(answer, dict) else None
+    found = []
+    for interface in interfaces if isinstance(interfaces, list) else []:
+        if not isinstance(interface, dict):
+            continue
+        state = str(interface.get("state") or "").split(",")
+        mac = interface.get("macAddr")
+        if (
+            "UP" in state
+            and "LOOPBACK" not in state
+            and interface.get("ipv4Addr")
+            and isinstance(mac, str)
+            and re.fullmatch(r"(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}", mac)
+            and mac != "00:00:00:00:00:00"
+        ):
+            found.append(mac.lower())
+    return tuple(found)
 
 
 @dataclass
@@ -392,6 +446,11 @@ class P40ApiClient:
             model=own.get("model") or "KEBA P40",
             sw_version=version,
             webconfigurl=f"https://{self._host}:8443",
+            # For the device page only: a wallbox that does not say leaves them empty
+            hw_version=config_value(
+                await self._request("GET", "/v2/configs/system/device_info"), "revision"
+            ),
+            mac_addresses=network_macs(await self._request("GET", "/v2/configs/network")),
         )
 
     @staticmethod
@@ -534,17 +593,10 @@ class P40ApiClient:
     async def package_version(self) -> str | None:
         """The installed software package, e.g. "1.5.4": what KEBA calls the firmware version
         and what an update replaces. None when the wallbox does not say."""
-        result = await self._request("GET", "/v2/configs/system/application_version_package")
-        pairs = result.get("configs") if isinstance(result, dict) else None
-        value = next(
-            (
-                pair.get("value")
-                for pair in (pairs if isinstance(pairs, list) else [])
-                if isinstance(pair, dict) and pair.get("key") == "application_version_package"
-            ),
-            None,
+        return config_value(
+            await self._request("GET", "/v2/configs/system/application_version_package"),
+            "application_version_package",
         )
-        return value.strip() if isinstance(value, str) and value.strip() else None
 
     async def check_update(self, language: str = "en") -> dict | None:
         """Have the wallbox ask KEBA's portal for an update, as the KEBA app does.

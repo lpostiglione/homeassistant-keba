@@ -7,6 +7,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import time
 from datetime import datetime, timezone
 from ipaddress import ip_address
 from types import SimpleNamespace
@@ -175,8 +176,59 @@ async def test_device_identity_needs_the_wallbox_it_names(aioclient_mock, serial
     aioclient_mock.get(BASE + "/serialnumber", status=serial[0], text=serial[1])
     aioclient_mock.get(BASE + "/version", text='"2.5.1"')
     aioclient_mock.get(BASE + "/v2/wallboxes", status=wallboxes[0], json={"wallboxes": wallboxes[1]})
+    aioclient_mock.get(BASE + "/v2/configs/system/device_info", status=500)
+    aioclient_mock.get(BASE + "/v2/configs/network", status=500)
     info = await client.get_device_info()
     assert (info and (info.device_id, info.model)) == expected
+    # what only the device page shows is left empty by a wallbox that does not say
+    assert info is None or (info.hw_version, info.mac_addresses) == (None, ())
+    await client._session.close()
+
+
+KEY = "KC-P40-16EU0-C6S1AM00-LS1R1101BL0-BK00"
+
+
+@pytest.mark.parametrize(
+    ("model", "words"),
+    [
+        (KEY, "KeContact P40, 16 A, cable"),
+        ("KC-P40-32EU0-S0S1AM00-LS1R1101BL0-BK00", "KeContact P40, 32 A, socket"),
+        ("KC-P40-32EU0-R0", "KeContact P40, 32 A, socket"),
+        ("KC-P40-20EU0-X6S1", "KeContact P40"),  # parts KEBA's key table does not name
+        ("KC-P30-16EU0-C6", "KC-P30-16EU0-C6"),  # another family: as it is
+        ("KEBA P40", "KEBA P40"),
+        ("", ""),
+    ],
+)
+def test_the_product_key_reads_as_a_model_in_words(model, words):
+    assert api.P40DeviceInfo(device_id="1", model=model).model_name == words
+
+
+async def test_the_device_page_gets_revision_and_the_addresses_in_use(aioclient_mock):
+    client = _client(aioclient_mock)
+    aioclient_mock.get(BASE + "/serialnumber", text="1")
+    aioclient_mock.get(BASE + "/version", text='"2.6.0"')
+    aioclient_mock.get(BASE + "/v2/wallboxes", json={"wallboxes": [{"serialNumber": "1", "model": KEY}]})
+    aioclient_mock.get(
+        BASE + "/v2/configs/system/device_info",
+        json={"configs": [{"key": "revision", "value": "07"}, {"key": "wallboxmodel", "value": KEY}]},
+    )
+    up = "UP,BROADCAST,RUNNING,MULTICAST"
+    aioclient_mock.get(
+        BASE + "/v2/configs/network",
+        json={"data": [
+            {"name": "eth0", "state": up, "ipv4Addr": "192.0.2.7", "macAddr": "00:60:B5:00:00:01"},
+            {"name": "lo", "state": "UP,LOOPBACK,RUNNING", "ipv4Addr": "127.0.0.1", "macAddr": "00:00:00:00:00:00"},
+            # not connected: its address would tie the device to nothing on the network
+            {"name": "wlan0", "state": "BROADCAST,MULTICAST", "ipv4Addr": None, "macAddr": "00:60:B5:00:00:02"},
+            {"name": "eth1", "state": up, "ipv4Addr": "192.0.2.8", "macAddr": "not an address"},
+            {"name": "eth2", "state": up, "ipv4Addr": "192.0.2.9", "macAddr": None},
+            "no interface",
+        ]},
+    )
+    info = await client.get_device_info()
+    assert (info.hw_version, info.mac_addresses) == ("07", ("00:60:b5:00:00:01",))
+    assert api.network_macs({"data": "none"}) == api.network_macs([]) == ()
     await client._session.close()
 
 
@@ -1106,6 +1158,86 @@ async def test_install_requests_the_fresh_offer_and_follows_it_until_the_wallbox
     await cs.close()
 
 
+async def test_an_update_stays_in_progress_while_the_wallbox_restarts(hass):
+    fake = FakeApi()
+    # the install's own question and its refresh, a poll, two without an answer, back again
+    fake.states = [_state(), _state(), _state(), None, None, _state(), _state()]
+    fake.offer = OFFER
+    fake.update_states = [
+        {"updateProcessStatus": "INSTALLED"},
+        {"updateProcessStatus": "INSTALLED"},
+        {"updateProcessStatus": "INSTALLING", "firmwareDownloadPercent": 100},
+    ]
+    cs, firmware = await _firmware(hass, fake)
+
+    async def shown():
+        await cs.coordinator.async_refresh()
+        await firmware.async_update()
+        wait = cs.coordinator.update_interval.total_seconds()
+        return firmware.available, firmware.in_progress, firmware.update_percentage, wait
+
+    await firmware.async_install(None, False)
+    assert await shown() == (True, True, None, 15)  # installing
+    # away: still the update, how far is not known, and asked again without the backoff
+    assert await shown() == (True, True, None, 15)
+    assert await shown() == (True, True, None, 15)
+    assert not cs.coordinator.last_update_success
+    fake.package, fake.offer = "1.6.0", {}
+    assert await shown() == (True, False, None, 15)  # back: it reports the update installed
+    assert (firmware.installed_version, firmware.state) == ("1.6.0", "off")
+    assert cs._update_watch_until == 0.0
+    await cs.close()
+
+
+async def test_a_wallbox_that_stays_away_after_an_update_is_away_and_not_updating(hass):
+    fake = FakeApi()
+    fake.states = [_state(), _state(), None, None, None, _state()]
+    fake.offer = OFFER
+    cs, firmware = await _firmware(hass, fake)
+    heard = MagicMock()
+    cs.add_callback(heard)
+
+    async def shown():
+        await cs.coordinator.async_refresh()
+        await firmware.async_update()
+        return firmware.available, cs.coordinator.update_interval.total_seconds()
+
+    await firmware.async_install(None, False)
+    assert await shown() == (True, 15)
+    cs._update_watch_until = time.monotonic() - 1  # the hour KEBA gives an update is over
+    heard.reset_mock()
+    assert await shown() == (False, 30)  # unavailable like everything else, and backing off
+    heard.assert_called_once()  # told, though the poll before had failed as well
+    assert cs._update_watch_until == 0.0
+    assert await shown() == (False, 60)
+    heard.assert_called_once()
+    fake.package, fake.offer = "1.6.0", {}
+    assert await shown() == (True, 15)
+    await firmware.async_update()
+    assert (firmware.in_progress, firmware.installed_version) == (False, "1.6.0")
+    await cs.close()
+
+
+async def test_the_device_entry_names_the_model_in_words_and_keeps_the_key_as_its_id(hass):
+    from custom_components.keba_kecontact_p40 import update as update_platform
+
+    cs = _station(hass, FakeApi())
+    cs._device_info = api.P40DeviceInfo(
+        device_id="1", model=KEY, hw_version="07", mac_addresses=("00:60:b5:00:00:01",)
+    )
+    entities = []
+    await update_platform.async_setup_entry(
+        hass, SimpleNamespace(runtime_data=cs), lambda found, update=False: entities.extend(found)
+    )
+    info = entities[0].device_info
+    assert (info.name, info.model, info.model_id) == (
+        "KEBA P40", "KeContact P40, 16 A, cable", KEY,
+    )
+    assert (info.serial_number, info.hw_version) == ("1", "07")
+    assert info.connections == {(dr.CONNECTION_NETWORK_MAC, "00:60:b5:00:00:01")}
+    await cs.close()
+
+
 @pytest.mark.parametrize(
     ("status", "version", "warned"),
     [("INSTALLED", "1.6.0", False), ("DOWNLOAD_FAILED", "1.5.4", True)],
@@ -1537,7 +1669,10 @@ class SetupApi(FakeApi):
         return self.login_ok
 
     async def get_device_info(self):
-        return api.P40DeviceInfo(device_id=self.serial, model="KEBA P40", webconfigurl=BASE)
+        return api.P40DeviceInfo(
+            device_id=self.serial, model="KEBA P40", webconfigurl=BASE,
+            hw_version="07", mac_addresses=("00:60:b5:00:00:01",),
+        )
 
     async def get_wallbox(self, serial_number=None, prefer=None):
         return {"serialNumber": self.serial}
@@ -1857,6 +1992,12 @@ async def test_setup_takes_over_old_entry_and_keeps_entity_ids(
     assert moved_device.name_by_user == "Wallbox"
     assert len(dev_reg.devices) == 1  # no second device next to the old one
     assert moved_device.sw_version == "1.5.4"  # the software package, not the REST API's version
+    assert (moved_device.name, moved_device.manufacturer) == ("KEBA P40", "KEBA")
+    assert (moved_device.serial_number, moved_device.hw_version) == (serial, "07")
+    assert moved_device.connections == {(dr.CONNECTION_NETWORK_MAC, "00:60:b5:00:00:01")}
+    # a model that is no product key is shown as it is, and not a second time as its ID
+    assert (moved_device.model, moved_device.model_id) == ("KEBA P40", None)
+    assert moved_device.configuration_url == BASE
     assert new.pref_disable_polling
     # the entities, by unique ID, that the combined integration created for a P40, without
     # the two that never showed a value of their own
@@ -2005,9 +2146,11 @@ async def test_every_request_of_a_pinned_client_checks_the_certificate(aioclient
     assert await client.is_p40()
     assert await client.login(password="pw")
     assert await client._refresh_access_token("a")
+    aioclient_mock.get(BASE + "/v2/configs/system/device_info", json={"configs": []})
+    aioclient_mock.get(BASE + "/v2/configs/network", json={"data": []})
     assert await client.get_device_info()
-    # serial number, login, refresh, version, wallbox list
-    assert len(checks) == 5 and all(check is client._ssl for check in checks)
+    # serial number, login, refresh, version, wallbox list, device information, network
+    assert len(checks) == 7 and all(check is client._ssl for check in checks)
 
     # Another certificate: nothing is sent, and it is not an ordinary failed request
     aioclient_mock.clear_requests()

@@ -41,6 +41,14 @@ class KebaFirmwareUpdate(KebaBaseEntity, UpdateEntity):
         self._attr_release_summary = get("Update notes")
         self._attr_in_progress = bool(get("Update in progress"))
         self._attr_update_percentage = get("Update percent")
+        if self._charging_station.update_running and not super().available:
+            # The wallbox restarts to finish the update: still in progress, how far unknown
+            self._attr_in_progress, self._attr_update_percentage = True, None
+
+    @property
+    def available(self) -> bool:
+        """Also while the wallbox is away to install the update: that is progress, not a fault."""
+        return super().available or self._charging_station.update_running
 
     async def async_added_to_hass(self) -> None:
         """While this entity is enabled, the wallbox asks KEBA's portal once a day."""

@@ -252,6 +252,13 @@ class P40ChargingStation:
         except Exception as err:  # noqa: BLE001 - any failure must still feed the backoff
             reason = repr(err)
         delay = next_poll_delay(self.coordinator.update_interval.total_seconds(), ok)
+        if self.update_running:  # it restarts: see it come back without the backoff's wait
+            delay = POLL_INTERVAL
+        elif not ok and self._update_watch_until:
+            # The watch ran out while the wallbox is away: from here it is just away. The
+            # entities hear of failed polls only once, so the update entity is told now.
+            self._end_watch()
+            self.coordinator.async_update_listeners()
         self.coordinator.update_interval = timedelta(seconds=delay)
         if not ok:
             raise UpdateFailed(f"{reason}; next try in {delay:.0f} s")
@@ -680,6 +687,12 @@ class P40ChargingStation:
             if ours in device.identifiers:
                 registry.async_update_device(device.id, sw_version=version)
 
+    @property
+    def update_running(self) -> bool:
+        """An update we follow is under way, which includes the wallbox's restart. Not for
+        longer than the watch lasts: a wallbox that stays away is then just away."""
+        return time.monotonic() < self._update_watch_until
+
     async def _watch_update(self, now: float) -> None:
         """Follow the update we requested until it ends; then read the version again."""
         status = await self._api.update_status() or {}
@@ -696,9 +709,13 @@ class P40ChargingStation:
         if ended and self._update_status != "INSTALLED":
             _LOGGER.warning("The wallbox's update ended as %s", self._update_status)
         if ended or now >= self._update_watch_until:
-            self._update_watch_until = 0.0
-            self._update_status = self._update_percent = None
-            self._next_update_check = 0.0  # in this poll: the version it runs now
+            self._end_watch()
+
+    def _end_watch(self) -> None:
+        """Stop following the update; the next poll that answers reads the version it runs."""
+        self._update_watch_until = 0.0
+        self._update_status = self._update_percent = None
+        self._next_update_check = 0.0
 
     async def install_update(self) -> None:
         """Have the wallbox download and install the update KEBA's portal offers. It reboots."""

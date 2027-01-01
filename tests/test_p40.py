@@ -694,7 +694,9 @@ async def test_every_power_the_number_shows_sets_the_amperes_it_stands_for(hass)
     cs = _station(hass, FakeApi())
     cs.set_current_max_permanent = AsyncMock()
     async def amperes_for(power):
+        cs.set_current_max_permanent.reset_mock()
         await cs.set_power_max_permanent(power)
+        cs.set_current_max_permanent.assert_awaited_once()  # each request is a write
         return cs.set_current_max_permanent.call_args.args[0]
 
     for per_ampere in (0.23, 0.46, 0.69, 0.684, 0.72):  # one to three phases, 228 to 240 V

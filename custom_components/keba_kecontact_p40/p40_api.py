@@ -43,21 +43,25 @@ class P40DeviceInfo:
 
     @property
     def model_name(self) -> str:
-        """The model in words, e.g. "KeContact P40 (16 A, cable)".
+        """The model in words, e.g. "KeContact P40 (11 kW, cable)".
 
-        Read from the product key as KEBA's technical data describe it: the nominal
-        current, the connector (a cable, or a socket by the Modbus guide) and the PLC
-        module, which only the P40 Pro has. Any other key stays as it is.
+        Read from the product key by the table in KEBA's technical data, checked against
+        the keys and names in KEBA's product overviews: nominal current and phases give
+        the power, the connector is a cable or a socket, and a Pro is a 32 A wallbox with
+        the PLC module. Any other key stays as it is.
         """
         parts = self.model.split("-")
         if len(parts) < 4 or parts[:2] != ["KC", "P40"]:
             return self.model
-        current = re.match(r"(16|32)\D", parts[2])
-        connector = (dict.fromkeys("CPTN", "cable") | dict.fromkeys("SR", "socket")).get(
-            parts[3][:1]
-        )
-        name = "KeContact P40 Pro" if parts[3][6:7] == "P" else "KeContact P40"
-        details = ", ".join(filter(None, [current and f"{current[1]} A", connector]))
+        amperes = re.match(r"(16|32)\D", parts[2])
+        # positions of the third block: connector, cable, phases, ..., PLC as the seventh
+        connector, phases, plc = parts[3][:1], parts[3][2:3], parts[3][6:7]
+        power = amperes and {
+            ("16", "1"): "3.7 kW", ("16", "3"): "11 kW", ("32", "1"): "7.4 kW", ("32", "3"): "22 kW",
+        }.get((amperes[1], "3" if phases == "S" else phases))  # S: three phases, switchable
+        plug = (dict.fromkeys("CPTN", "cable") | dict.fromkeys("SR", "socket")).get(connector)
+        name = "KeContact P40 Pro" if amperes and amperes[1] == "32" and plc == "P" else "KeContact P40"
+        details = ", ".join(filter(None, [power, plug]))
         return f"{name} ({details})" if details else name
 
 

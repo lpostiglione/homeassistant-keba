@@ -191,14 +191,18 @@ KEY = "KC-P40-16EU0-C6S1AM00-LS1R1101BL0-BK00"
 @pytest.mark.parametrize(
     ("model", "words"),
     [
-        (KEY, "KeContact P40 (16 A, cable)"),
-        ("KC-P40-32EU0-S0S1AM00-LS1R1101BL0-BK00", "KeContact P40 (32 A, socket)"),
-        ("KC-P40-32EU0-R0", "KeContact P40 (32 A, socket)"),
-        # the key of KEBA's Modbus guide: with the PLC module, which only the Pro has
-        ("KC-P40-32EU0-C633ALP0-LS1R1111BL0-CL00", "KeContact P40 Pro (32 A, cable)"),
-        ("KC-P40-20EU0-X633ALP0", "KeContact P40 Pro"),
-        ("KC-P40-20EU0-X6S1", "KeContact P40"),  # parts KEBA's key table does not name
-        ("KC-P40-16EU0-", "KeContact P40 (16 A)"),  # cut short: no connector to read
+        # keys and names as KEBA's product overviews pair them
+        (KEY, "KeContact P40 (11 kW, cable)"),
+        ("KC-P40-16EU0-C6S1AE00-LS1R1101BL0-WH00", "KeContact P40 (11 kW, cable)"),
+        ("KC-P40-32EU0-C613AM00-LS1R1101BL0-WH00", "KeContact P40 (7.4 kW, cable)"),  # 32 A, no Pro
+        ("KC-P40-32EU0-C613AMP0-LS1R1111BL0-BK00", "KeContact P40 Pro (7.4 kW, cable)"),
+        ("KC-P40-32EU0-C6S3ALP0-LS1R1101BL0-BK00", "KeContact P40 Pro (22 kW, cable)"),
+        ("KC-P40-32EU0-C633ALP0-LS1R1111BL0-CL00", "KeContact P40 Pro (22 kW, cable)"),
+        # as shops list it: a socket model with the PLC module that is sold as a P40
+        ("KC-P40-16EU0-S0S3AMP0-LS1R1101BL0-BK00", "KeContact P40 (11 kW, socket)"),
+        ("KC-P40-32EU0-R0", "KeContact P40 (socket)"),  # cut short: what is there is read
+        ("KC-P40-16EU0-", "KeContact P40"),
+        ("KC-P40-20EU0-X6X3ALP0", "KeContact P40"),  # values KEBA's table does not name
         ("KC-P30-16EU0-C6", "KC-P30-16EU0-C6"),  # another family: as it is
         ("KEBA P40", "KEBA P40"),
         ("", ""),
@@ -1268,7 +1272,7 @@ async def test_the_device_entry_names_the_model_in_words_and_keeps_the_key_as_it
     )
     info = entities[0].device_info
     assert (info.name, info.model, info.model_id) == (
-        "KEBA P40", "KeContact P40 (16 A, cable)", KEY,
+        "KEBA P40", "KeContact P40 (11 kW, cable)", KEY,
     )
     assert (info.serial_number, info.hw_version) == ("1", "07")
     assert info.connections == {(dr.CONNECTION_NETWORK_MAC, "00:60:b5:00:00:01")}

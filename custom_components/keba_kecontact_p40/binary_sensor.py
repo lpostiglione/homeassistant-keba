@@ -35,6 +35,7 @@ SENSOR_TYPES = [
         name="Permanent cable lock",
         icon="mdi:lock",
         entity_registry_enabled_default=False,
+        entity_category=EntityCategory.DIAGNOSTIC,
     ),
     BinarySensorEntityDescription(
         key="Authreq",

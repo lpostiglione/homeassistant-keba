@@ -1290,6 +1290,36 @@ async def test_device_firmware_follows_the_package_after_the_wallbox_was_away(ha
     await cs.close()
 
 
+@pytest.mark.parametrize(
+    ("reason", "text"),
+    [
+        ("UNPLUG_EV", "Car unplugged"),
+        ("SOCKET_FW_UPDATE", "Firmware update"),
+        ("USER_TERMINATED_SMARTHOME", "Stopped by a smart home command"),
+        ("SOME_NEW_REASON", "Some new reason"),  # not in the list: its own words
+        (None, None),
+        ("", None),
+        (7, None),
+    ],
+)
+def test_session_end_reason_reads_in_plain_words(reason, text):
+    assert station.end_reason_text(reason) == text
+
+
+def test_only_what_one_watches_while_charging_is_outside_diagnostics():
+    from custom_components.keba_kecontact_p40 import binary_sensor, sensor
+
+    def plain(descriptions):
+        return {d.key for d in descriptions if d.entity_category is None}
+
+    assert plain(sensor.SENSOR_TYPES + sensor.P40_SENSOR_TYPES) == {
+        "State_details", "P", "E pres", "E total", "Curr offered",
+    }
+    assert plain(binary_sensor.SENSOR_TYPES + binary_sensor.P40_BINARY_SENSOR_TYPES) == {
+        "Plug_EV", "State_on", "Session Active",
+    }
+
+
 def test_lmgmt_value_reads_the_answer_of_the_wallbox():
     answer = {"configs": [{"key": "min_default_current", "value": "8000"},
                           {"key": "max_available_current", "value": "16000"}]}
@@ -1331,8 +1361,12 @@ async def test_lock_and_session_energy_follow_the_session(hass):
     assert cs.get_value("E pres") is None  # no meter reading: unknown, not back to 0
 
     fake.sessions = [_session("CLOSED", end_date=1_798_000_000_000, energy=13_527_600)]
+    fake.sessions[0].termination_reason = "UNPLUG_EV"
     await cs.coordinator.async_refresh()
     assert (cs.get_value("Authreq"), cs.get_value("E pres")) == (1, 13.5276)  # not back to 0
+    assert (cs.get_value("reason"), cs.get_value("Session ended by")) == (
+        "UNPLUG_EV", "Car unplugged"
+    )
     ended = KebaSensor(cs, next(d for d in SENSOR_TYPES if d.key == "ended"))
     await ended.async_update()
     assert ended.native_value == datetime.fromtimestamp(1_798_000_000, tz=timezone.utc)
@@ -1791,7 +1825,7 @@ async def test_setup_takes_over_old_entry_and_keeps_entity_ids(
         ("button", "start_charging"), ("button", "stop_charging"),
         ("switch", "In service"), ("number", "Power limit"), ("update", "Firmware"),
         ("sensor", "Error"), ("sensor", "Metering firmware"), ("sensor", "Safety firmware"),
-        ("sensor", "REST API version"),
+        ("sensor", "REST API version"), ("sensor", "Session ended by"),
     }
     assert created == {
         (d, f"{DOMAIN}-{serial}-{key}")

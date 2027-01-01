@@ -37,6 +37,7 @@ Both discover the wallbox on the network, check its certificate, name the fault 
 - Setups from before version 5.4 keep their lock: unlocking starts a session, locking stops it, as the two buttons do. New setups have it switched off, and version 6 removes it
 - A sensor **Error** that names the fault in the wallbox's error code (ground failure, high temperature, overcurrent and so on), with where it is, how severe it is and what KEBA advises. The names are KEBA's own, from its P40 Modbus guide, which lists the same codes; a code it does not list shows as "Unknown error". The raw code stays available as a disabled sensor
 - The firmware version on the device page is the wallbox's software package, the one the KEBA app shows and an update replaces. The firmware of its base I/O, metering and safety boards and the version of its REST API are diagnostic sensors, disabled by default
+- A sensor **Session ended by** that says in plain words why the last session ended (car unplugged, firmware update, power loss and so on); disabled by default, like the other session details
 - A diagnostics download on the integration's page, without the password, the RFID tags, the address, the serial number and the name you gave the wallbox
 
 Per-phase currents and voltages, session details and other diagnostic entities are disabled by default. Enable them on the device page.

@@ -25,6 +25,8 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from .entity import KebaBaseEntity
 from .p40_charging_station import P40ChargingStation
 
+# Without a category, on the device page under "Sensors": what one watches while a car
+# charges. The detail readings and the fixed values are diagnostic.
 SENSOR_TYPES = [
     # default
     SensorEntityDescription(key="State_details", name="Status", icon="mdi:ev-station"),
@@ -40,6 +42,7 @@ SENSOR_TYPES = [
         name="Set current",
         native_unit_of_measurement=UnitOfElectricCurrent.AMPERE,
         device_class=SensorDeviceClass.CURRENT,
+        entity_category=EntityCategory.DIAGNOSTIC,
     ),
     SensorEntityDescription(
         key="E pres",  # codespell:ignore pres
@@ -60,12 +63,14 @@ SENSOR_TYPES = [
         name="RFID tag",
         icon="mdi:card-account-details-outline",
         entity_registry_enabled_default=False,
+        entity_category=EntityCategory.DIAGNOSTIC,
     ),
     SensorEntityDescription(
         key="PF",
         name="Power factor",
         device_class=SensorDeviceClass.POWER_FACTOR,
         entity_registry_enabled_default=False,
+        entity_category=EntityCategory.DIAGNOSTIC,
     ),
     SensorEntityDescription(
         key="U1",
@@ -73,6 +78,7 @@ SENSOR_TYPES = [
         device_class=SensorDeviceClass.VOLTAGE,
         native_unit_of_measurement=UnitOfElectricPotential.VOLT,
         entity_registry_enabled_default=False,
+        entity_category=EntityCategory.DIAGNOSTIC,
     ),
     SensorEntityDescription(
         key="U2",
@@ -80,6 +86,7 @@ SENSOR_TYPES = [
         device_class=SensorDeviceClass.VOLTAGE,
         native_unit_of_measurement=UnitOfElectricPotential.VOLT,
         entity_registry_enabled_default=False,
+        entity_category=EntityCategory.DIAGNOSTIC,
     ),
     SensorEntityDescription(
         key="U3",
@@ -87,6 +94,7 @@ SENSOR_TYPES = [
         device_class=SensorDeviceClass.VOLTAGE,
         native_unit_of_measurement=UnitOfElectricPotential.VOLT,
         entity_registry_enabled_default=False,
+        entity_category=EntityCategory.DIAGNOSTIC,
     ),
     SensorEntityDescription(
         key="I1",
@@ -94,6 +102,7 @@ SENSOR_TYPES = [
         device_class=SensorDeviceClass.CURRENT,
         native_unit_of_measurement=UnitOfElectricCurrent.AMPERE,
         entity_registry_enabled_default=False,
+        entity_category=EntityCategory.DIAGNOSTIC,
     ),
     SensorEntityDescription(
         key="I2",
@@ -101,6 +110,7 @@ SENSOR_TYPES = [
         device_class=SensorDeviceClass.CURRENT,
         native_unit_of_measurement=UnitOfElectricCurrent.AMPERE,
         entity_registry_enabled_default=False,
+        entity_category=EntityCategory.DIAGNOSTIC,
     ),
     SensorEntityDescription(
         key="I3",
@@ -108,6 +118,7 @@ SENSOR_TYPES = [
         device_class=SensorDeviceClass.CURRENT,
         native_unit_of_measurement=UnitOfElectricCurrent.AMPERE,
         entity_registry_enabled_default=False,
+        entity_category=EntityCategory.DIAGNOSTIC,
     ),
     SensorEntityDescription(
         key="Max curr",
@@ -115,12 +126,14 @@ SENSOR_TYPES = [
         native_unit_of_measurement=UnitOfElectricCurrent.AMPERE,
         device_class=SensorDeviceClass.CURRENT,
         entity_registry_enabled_default=False,
+        entity_category=EntityCategory.DIAGNOSTIC,
     ),
     SensorEntityDescription(
         key="Max curr %",
         name="Maximum current % (system)",
         native_unit_of_measurement=PERCENTAGE,
         entity_registry_enabled_default=False,
+        entity_category=EntityCategory.DIAGNOSTIC,
     ),
     SensorEntityDescription(
         key="Curr HW",
@@ -128,16 +141,19 @@ SENSOR_TYPES = [
         native_unit_of_measurement=UnitOfElectricCurrent.AMPERE,
         device_class=SensorDeviceClass.CURRENT,
         entity_registry_enabled_default=False,
+        entity_category=EntityCategory.DIAGNOSTIC,
     ),
     SensorEntityDescription(
         key="Output",
         name="Input X1.1",
         entity_registry_enabled_default=False,
+        entity_category=EntityCategory.DIAGNOSTIC,
     ),
     SensorEntityDescription(
         key="Input",
         name="Input X1.2",
         entity_registry_enabled_default=False,
+        entity_category=EntityCategory.DIAGNOSTIC,
     ),
     SensorEntityDescription(
         key="State",
@@ -202,6 +218,7 @@ P40_SENSOR_TYPES = [
         native_unit_of_measurement=UnitOfTemperature.CELSIUS,
         device_class=SensorDeviceClass.TEMPERATURE,
         state_class=SensorStateClass.MEASUREMENT,
+        entity_category=EntityCategory.DIAGNOSTIC,
     ),
     SensorEntityDescription(
         key="Phases Supported",
@@ -214,6 +231,7 @@ P40_SENSOR_TYPES = [
         key="Phase Used",
         name="Phase Used",
         icon="mdi:sine-wave",
+        entity_category=EntityCategory.DIAGNOSTIC,
     ),
     SensorEntityDescription(
         key="Raw State",
@@ -233,6 +251,13 @@ P40_SENSOR_TYPES = [
         key="Model",
         name="Model",
         icon="mdi:information",
+        entity_registry_enabled_default=False,
+        entity_category=EntityCategory.DIAGNOSTIC,
+    ),
+    SensorEntityDescription(
+        key="Session ended by",
+        name="Session ended by",
+        icon="mdi:flag-checkered",
         entity_registry_enabled_default=False,
         entity_category=EntityCategory.DIAGNOSTIC,
     ),

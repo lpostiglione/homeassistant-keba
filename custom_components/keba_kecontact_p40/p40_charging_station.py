@@ -77,6 +77,34 @@ ERROR_NAMES = {  # by (location, specific code)
     (3, 5): "EV communication error",
 }
 # DEGRADED is, in KEBA's API description, "The wallbox has some error (see the errorCode)"
+# Why the wallbox says a session ended (its terminationReason), in plain words
+END_REASONS = {
+    "UNPLUG_EV": "Car unplugged",
+    "SOCKET_FAILURE": "Wallbox fault",
+    "LOCAL": "Closed by the wallbox",
+    "REMOTE": "Stopped remotely",
+    "SOCKET_FW_UPDATE": "Firmware update",
+    "SOCKET_HEARTBEAT_TIMEOUT": "Heartbeat timeout",
+    "SOCKET_REBOOT": "Wallbox restart",
+    "POWER_LOSS": "Power loss",
+    "HARD_RESET": "Hard reset",
+    "SOFT_RESET": "Soft reset",
+    "UNLOCK_CONNECTOR": "Connector unlocked",
+    "DE_AUTHORIZED": "Authorization withdrawn",
+    "USER_TERMINATED_RFID": "Stopped with an RFID tag",
+    "USER_TERMINATED_SMARTHOME": "Stopped by a smart home command",
+    "USER_TERMINATED_PAYMENT_TERMINAL": "Stopped at the payment terminal",
+    "FORCE_CLOSE": "Closed by force",
+}
+
+
+def end_reason_text(reason: Any) -> str | None:
+    """The end reason in plain words; one this list does not know keeps its own words."""
+    if not reason or not isinstance(reason, str):
+        return None
+    return END_REASONS.get(reason) or reason.replace("_", " ").capitalize()
+
+
 ERROR_STATES = ("RECOVER_FROM_ERROR", "UNRECOVERABLE_ERROR", "DEGRADED")
 
 
@@ -422,6 +450,7 @@ class P40ChargingStation:
         else:
             self._state_cache["ended"] = None
         self._state_cache["reason"] = self._last_completed_session.termination_reason if self._last_completed_session else None
+        self._state_cache["Session ended by"] = end_reason_text(self._state_cache["reason"])
 
         # Session energy in kWh. energyConsumed == live meter - session start meter (verified against
         # the wallbox's own logs), so it stays current without polling the sessions endpoint.

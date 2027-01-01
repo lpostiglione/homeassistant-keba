@@ -89,6 +89,8 @@ class FakeApi:
         self.update_states = []  # popped per status read of a requested update
         self.status_reads = 0
 
+    serial = "1"  # the wallbox every request has to name: as it reports it, without quotes
+
     async def package_version(self):
         self.package_reads = getattr(self, "package_reads", 0) + 1
         return self.package
@@ -122,6 +124,7 @@ class FakeApi:
         )
 
     async def get_wallbox(self, serial):
+        assert serial == self.serial, serial
         return self._answer(self.states.pop(0))
 
     async def get_load_management(self):
@@ -131,6 +134,7 @@ class FakeApi:
         ]})
 
     async def get_sessions(self, serial, limit=10, **kwargs):
+        assert serial == self.serial, serial
         self.session_calls += 1
         return self._answer(self.sessions)
 
@@ -141,7 +145,17 @@ class FakeApi:
         if not self.commands_ok:
             raise api.KebaP40RejectedError("refused")
 
-    start_charging = stop_charging = unlock = set_load_management = set_availability = _command
+    def _named(name, of_wallbox=True):
+        """A command that is recorded under its name: several take the same arguments."""
+        async def command(self, *args):
+            assert not of_wallbox or args[0] == self.serial, args
+            await self._command(name, *args)
+
+        return command
+
+    start_charging, stop_charging = _named("start_charging"), _named("stop_charging")
+    unlock, set_availability = _named("unlock"), _named("set_availability")
+    set_load_management = _named("set_load_management", of_wallbox=False)
 
     async def reboot(self):
         if isinstance(self.commands_ok, Exception):
@@ -437,7 +451,7 @@ async def test_power_limit_is_the_current_limit_reckoned_as_the_app_does(
         assert 16 * per_ampere - 1e-9 <= high < 16 * per_ampere + 0.1
         assert low <= asked <= high
         await numbers[1].async_set_native_value(asked)
-        assert fake.commands == [({"max_available_current": written},)]
+        assert fake.commands == [("set_load_management", {"max_available_current": written})]
     await cs.close()
 
 
@@ -546,7 +560,7 @@ async def test_in_service_is_a_state_of_its_own_and_the_switch_sets_it(hass):
     assert seen == [(False, "out of service"), (True, "charging"), (None, "error")]
     await switches[0].async_turn_off()
     await switches[0].async_turn_on()
-    assert fake.commands == [("1", False), ("1", True)]
+    assert fake.commands == [("set_availability", "1", False), ("set_availability", "1", True)]
     fake.commands_ok = False
     with pytest.raises(HomeAssistantError):
         await switches[0].async_turn_off()
@@ -567,16 +581,9 @@ async def test_start_and_stop_buttons_send_what_the_lock_sent(hass):
         lambda entities, update=False: buttons.extend(entities),
     )
     by_key = {button.entity_description.key: button for button in buttons}
-    sent = []  # by name: stop and socket unlock take the same arguments
-    for name in ("start_charging", "stop_charging", "unlock_socket", "change_availability"):
-        async def record(*args, name=name):
-            sent.append((name, *args))
-            return True
-
-        setattr(fake, name, record)
     await by_key["start_charging"].async_press()  # with the tag the owner stored
     await by_key["stop_charging"].async_press()
-    assert sent == [("start_charging", "1", "0a1b2c3d"), ("stop_charging", "1")]
+    assert fake.commands == [("start_charging", "1", "0a1b2c3d"), ("stop_charging", "1")]
     await cs.close()
 
 
@@ -952,7 +959,8 @@ async def test_install_is_refused_in_a_session_without_an_offer_and_by_the_wallb
     fake.states = (
         [_state(), _state("CHARGING", session_active=True)]
         + [_state(session_active=value) for value in not_said]
-        + [None]
+        # no answer, and one that is no whole wallbox record: its "no session" is not taken
+        + [None, _state(None)]
         + [_state()] * 8
     )
     fake.offer = OFFER
@@ -960,7 +968,7 @@ async def test_install_is_refused_in_a_session_without_an_offer_and_by_the_wallb
     cs._next_update_check = 0.0
     await cs.coordinator.async_refresh()
     fake.commands.clear()
-    refusals = ["is open, and the update restarts"] + ["did not say"] * (len(not_said) + 1)
+    refusals = ["is open, and the update restarts"] + ["did not say"] * (len(not_said) + 2)
     for refusal in refusals:
         with pytest.raises(HomeAssistantError, match=refusal):
             await firmware.async_install(None, False)
@@ -1227,20 +1235,25 @@ async def test_failed_session_lookup_keeps_the_sessions_and_asks_again_soon(hass
 
 
 @pytest.mark.parametrize(
-    "command",
+    ("command", "sent"),
     [
-        lambda cs: cs.start("A2D80F8E"),
-        lambda cs: cs.stop(),
-        lambda cs: cs.unlock_socket(),
-        lambda cs: cs.set_current_max_permanent(10),
+        (lambda cs: cs.start("A2D80F8E"), ("start_charging", "1", "A2D80F8E")),
+        (lambda cs: cs.start(), ("start_charging", "1", None)),
+        (lambda cs: cs.stop(), ("stop_charging", "1")),
+        (lambda cs: cs.unlock_socket(), ("unlock", "1")),
+        (lambda cs: cs.set_in_service(False), ("set_availability", "1", False)),
+        (
+            lambda cs: cs.set_current_max_permanent(10),
+            ("set_load_management", {"max_available_current": 10000}),
+        ),
     ],
 )
-async def test_refused_command_raises_after_reading_the_wallbox_again(hass, command):
+async def test_refused_command_raises_after_reading_the_wallbox_again(hass, command, sent):
     fake = FakeApi()
     fake.states = [_state(), _state()]
     cs = _station(hass, fake)
     await command(cs)
-    assert len(fake.commands) == 1 and len(fake.states) == 1  # sent once, then re-read
+    assert fake.commands == [sent] and len(fake.states) == 1  # sent once, then re-read
 
     # refused, or the wallbox could not be reached: an error the user is shown either way
     fake.commands_ok = False
@@ -1259,7 +1272,7 @@ async def test_set_current_writes_milliamps_to_load_management(hass):
     fake.states = [_state()]
     cs = _station(hass, fake)
     await cs.set_current_max_permanent(10)
-    assert fake.commands == [({"max_available_current": 10000},)]
+    assert fake.commands == [("set_load_management", {"max_available_current": 10000})]
     await cs.close()
 
 

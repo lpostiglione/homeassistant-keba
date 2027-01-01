@@ -117,11 +117,11 @@ If you use it with a UDP model, switch to [dannerph/homeassistant-keba](https://
 ## Development
 
 ```sh
-pip install pytest-homeassistant keba-kecontact-p40
+pip install pytest-homeassistant $(jq -r '.requirements[]' custom_components/keba_kecontact_p40/manifest.json)
 pytest
 ```
 
-The tests run against the library version that `manifest.json` requires.
+The second package is the library, in the version that `manifest.json` requires.
 
 Use a fresh environment, or run `pip uninstall pytest-homeassistant-custom-component` first: the two packages provide the same fixtures and do not work side by side.
 

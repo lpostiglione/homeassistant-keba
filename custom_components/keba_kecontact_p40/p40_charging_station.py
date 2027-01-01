@@ -24,6 +24,7 @@ from keba_kecontact_p40 import (
     KebaP40Error,
     Meter,
     Session,
+    Wallbox,
 )
 
 from .const import DOMAIN, MIN_CURRENT
@@ -292,11 +293,17 @@ class P40ChargingStation:
         """What KEBA's portal offers; {} when that is nothing newer."""
         return await self._api.check_update(self._language) or {}
 
+    async def _wallbox(self) -> Wallbox:
+        """The wallbox's record. One that names no state is not an answer to go by: not
+        to show, and not to tell from it that no session is open."""
+        wallbox = await self._api.get_wallbox(self._serial_number)
+        if wallbox.raw_state is None:
+            raise KebaP40Error("The wallbox names no state")
+        return wallbox
+
     async def _update_state_locked(self) -> None:
         try:
-            state = await self._api.get_wallbox(self._serial_number)
-            if state.raw_state is None:
-                raise KebaP40Error("The wallbox names no state")  # not an answer to show
+            state = await self._wallbox()
         except KebaP40Error:
             self._last_state_key = None  # what it missed meanwhile: read the sessions again
             self._versions_due = 0.0
@@ -773,7 +780,7 @@ class P40ChargingStation:
                 )
             # Asked last, right before the request, and not taken from the last poll: only an
             # explicit "no session" will do
-            state = await self._send(self._quiet(self._api.get_wallbox(self._serial_number)))
+            state = await self._send(self._quiet(self._wallbox()))
             # Only a plain "no" lets the update through: anything else the wallbox sends
             # in that field, or no answer, is not one
             if state is None or not isinstance(state.session_active, bool):

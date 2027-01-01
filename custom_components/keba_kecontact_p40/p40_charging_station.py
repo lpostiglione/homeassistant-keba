@@ -77,6 +77,34 @@ ERROR_NAMES = {  # by (location, specific code)
     (3, 5): "EV communication error",
 }
 # DEGRADED is, in KEBA's API description, "The wallbox has some error (see the errorCode)"
+# Why the wallbox says a session ended (its terminationReason), in plain words
+END_REASONS = {
+    "UNPLUG_EV": "Car unplugged",
+    "SOCKET_FAILURE": "Wallbox fault",
+    "LOCAL": "Closed by the wallbox",
+    "REMOTE": "Stopped remotely",
+    "SOCKET_FW_UPDATE": "Firmware update",
+    "SOCKET_HEARTBEAT_TIMEOUT": "Heartbeat timeout",
+    "SOCKET_REBOOT": "Wallbox restart",
+    "POWER_LOSS": "Power loss",
+    "HARD_RESET": "Hard reset",
+    "SOFT_RESET": "Soft reset",
+    "UNLOCK_CONNECTOR": "Connector unlocked",
+    "DE_AUTHORIZED": "Authorization withdrawn",
+    "USER_TERMINATED_RFID": "Stopped with an RFID tag",
+    "USER_TERMINATED_SMARTHOME": "Stopped by a smart home command",
+    "USER_TERMINATED_PAYMENT_TERMINAL": "Stopped at the payment terminal",
+    "FORCE_CLOSE": "Closed by force",
+}
+
+
+def end_reason_text(reason: Any) -> str | None:
+    """The end reason in plain words; one this list does not know keeps its own words."""
+    if not reason or not isinstance(reason, str):
+        return None
+    return END_REASONS.get(reason) or reason.replace("_", " ").capitalize()
+
+
 ERROR_STATES = ("RECOVER_FROM_ERROR", "UNRECOVERABLE_ERROR", "DEGRADED")
 
 
@@ -181,6 +209,9 @@ class P40ChargingStation:
         self._nominal_voltage: int | None = None  # in V, from load management config
         self._last_state_key: tuple | None = None  # state when sessions were last fetched
         self._session_lookups = 0  # polls in a row that found no session for an active wallbox
+        # A session was open since the last closed one we know was listed: until a newer closed
+        # one is, how "the last session" ended is not known (see the end details below)
+        self._end_unconfirmed = False
         self._next_slow_refresh = 0.0  # monotonic time of the next sessions + lmgmt refresh
         # The update check makes the wallbox ask KEBA's portal: not in the poll that sets up
         self._next_update_check = time.monotonic() + UPDATE_FIRST_CHECK
@@ -282,6 +313,8 @@ class P40ChargingStation:
             else:
                 self._current_session, last_closed = split_sessions(sessions)
                 if last_closed:
+                    if last_closed.id != getattr(self._last_completed_session, "id", None):
+                        self._end_unconfirmed = False  # a newer one: the end is known again
                     self._last_completed_session = last_closed
                 # A just-started session may not be in the session list yet: look again on the
                 # next polls, whatever the state then (it may have ended meanwhile), but not
@@ -415,13 +448,21 @@ class P40ChargingStation:
             )
         else:
             self._state_cache["started"] = None
-        if self._last_completed_session and self._last_completed_session.end_date:
-            self._state_cache["ended"] = datetime.fromtimestamp(
-                self._last_completed_session.end_date // 1000, tz=timezone.utc
-            )
-        else:
-            self._state_cache["ended"] = None
-        self._state_cache["reason"] = self._last_completed_session.termination_reason if self._last_completed_session else None
+        # How the last session ended. After a session was open and until the wallbox lists
+        # it as closed (the list lags, or reading it fails), the last closed one we know is
+        # the session before: its end is not this one's. Unknown then. While a session is
+        # open, the end shown is that of the one before, as it always was.
+        if state.session_active:
+            self._end_unconfirmed = True
+        behind = self._end_unconfirmed and not state.session_active
+        closed = None if behind else self._last_completed_session
+        self._state_cache["ended"] = (
+            datetime.fromtimestamp(closed.end_date // 1000, tz=timezone.utc)
+            if closed and closed.end_date
+            else None
+        )
+        self._state_cache["reason"] = closed.termination_reason if closed else None
+        self._state_cache["Session ended by"] = end_reason_text(self._state_cache["reason"])
 
         # Session energy in kWh. energyConsumed == live meter - session start meter (verified against
         # the wallbox's own logs), so it stays current without polling the sessions endpoint.

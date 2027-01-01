@@ -1378,6 +1378,31 @@ async def test_lock_and_session_energy_follow_the_session(hass):
     assert (cs.get_value("Authreq"), cs.get_value("E pres")) == (0, None)  # not the last 13.5
 
 
+async def test_the_end_of_a_session_that_was_never_listed_is_not_the_end_of_the_one_before(hass):
+    fake = FakeApi()
+    fake.states = [_state(), _state(session_active=True), _state(), _state(), _state()]
+    fake.sessions = [_session("CLOSED", end_date=5000, sid=1)]
+    fake.sessions[0].termination_reason = "POWER_LOSS"
+    cs = _station(hass, fake)
+
+    async def end():
+        await cs.coordinator.async_refresh()
+        return cs.get_value("reason"), cs.get_value("Session ended by")
+
+    assert await end() == ("POWER_LOSS", "Power loss")
+    fake.sessions = None  # from here the session list cannot be read
+    assert await end() == ("POWER_LOSS", "Power loss")  # a session is open: the one before
+    assert await end() == (None, None)  # it ended, and how is not known
+    cs._force_refresh = True
+    fake.sessions = [_session("CLOSED", end_date=5000, sid=1)]  # read again, but not listed yet
+    assert await end() == (None, None)
+    cs._force_refresh = True
+    fake.sessions = [_session("CLOSED", end_date=9000, sid=2), _session("CLOSED", end_date=5000, sid=1)]
+    fake.sessions[0].termination_reason = "UNPLUG_EV"
+    assert await end() == ("UNPLUG_EV", "Car unplugged")
+    await cs.close()
+
+
 async def test_failed_session_lookup_keeps_the_sessions_and_asks_again_soon(hass):
     fake = FakeApi()
     fake.states = [_state(session_active=True, meter=_meter([], value=3_000_000))] + [

@@ -209,6 +209,9 @@ class P40ChargingStation:
         self._nominal_voltage: int | None = None  # in V, from load management config
         self._last_state_key: tuple | None = None  # state when sessions were last fetched
         self._session_lookups = 0  # polls in a row that found no session for an active wallbox
+        # A session was open since the last closed one we know was listed: until a newer closed
+        # one is, how "the last session" ended is not known (see the end details below)
+        self._end_unconfirmed = False
         self._next_slow_refresh = 0.0  # monotonic time of the next sessions + lmgmt refresh
         # The update check makes the wallbox ask KEBA's portal: not in the poll that sets up
         self._next_update_check = time.monotonic() + UPDATE_FIRST_CHECK
@@ -310,6 +313,8 @@ class P40ChargingStation:
             else:
                 self._current_session, last_closed = split_sessions(sessions)
                 if last_closed:
+                    if last_closed.id != getattr(self._last_completed_session, "id", None):
+                        self._end_unconfirmed = False  # a newer one: the end is known again
                     self._last_completed_session = last_closed
                 # A just-started session may not be in the session list yet: look again on the
                 # next polls, whatever the state then (it may have ended meanwhile), but not
@@ -443,10 +448,13 @@ class P40ChargingStation:
             )
         else:
             self._state_cache["started"] = None
-        # How the last session ended. While the wallbox says no session is open but the one
-        # we know as open is not listed as closed yet (the list lags, or reading it failed),
-        # the last closed one is the session before: its end is not this one's. Unknown then.
-        behind = self._current_session is not None and state.session_active is False
+        # How the last session ended. After a session was open and until the wallbox lists
+        # it as closed (the list lags, or reading it fails), the last closed one we know is
+        # the session before: its end is not this one's. Unknown then. While a session is
+        # open, the end shown is that of the one before, as it always was.
+        if state.session_active:
+            self._end_unconfirmed = True
+        behind = self._end_unconfirmed and not state.session_active
         closed = None if behind else self._last_completed_session
         self._state_cache["ended"] = (
             datetime.fromtimestamp(closed.end_date // 1000, tz=timezone.utc)

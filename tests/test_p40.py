@@ -347,9 +347,13 @@ class FakeApi:
         self.status_reads = 0
 
     async def package_version(self):
-        return self.package and {
-            "configs": [{"key": "application_version_package", "value": self.package}]
-        }
+        self.package_reads = getattr(self, "package_reads", 0) + 1
+        return self.package
+
+    rest_api = "2.5.1"
+
+    async def api_version(self):
+        return self.rest_api
 
     async def check_update(self, language="en"):
         self.commands.append(("check", language))
@@ -1001,7 +1005,8 @@ async def test_update_is_checked_once_a_day_and_a_failed_check_keeps_the_last_an
         await firmware.async_update()
         return firmware.installed_version, firmware.latest_version, firmware.state
 
-    assert await shown() == (None, None, None)  # not in the poll that sets up
+    # the poll that sets up reads what is installed from the wallbox; the portal is not asked
+    assert await shown() == ("1.5.4", None, None)
     assert fake.commands == []
     cs._next_update_check = 0.0
     assert await shown() == ("1.5.4", "1.6.0", "on")
@@ -1052,13 +1057,15 @@ async def test_install_requests_the_fresh_offer_and_follows_it_until_the_wallbox
     assert await shown() == (True, 40)
     assert await shown() == (True, 40)
     assert await shown() == (True, None)  # installing: no download percentage
-    fake.package, fake.offer = "1.6.0", {}
+    fake.package, fake.rest_api, fake.offer = "1.6.0", "2.6.0", {}
     assert await shown() == (False, None)
     assert (firmware.installed_version, firmware.state) == ("1.6.0", "off")  # read in that poll
     assert cs._update_watch_until == 0.0 and fake.update_states == []
     reads = fake.status_reads
     await shown()
     assert fake.status_reads == reads  # the watch is over: no more status reads
+    # the new package brought a new REST API, and no poll failed in between
+    assert cs.get_value("REST API version") == "2.6.0"
     await cs.close()
 
 
@@ -1090,18 +1097,24 @@ async def test_install_is_refused_in_a_session_without_an_offer_and_by_the_wallb
     fake = FakeApi()
     # the poll saw no session; what counts is what the wallbox says right before the request,
     # after the portal has answered: a session that started since, no word on it, no answer
-    fake.states = [
-        _state(), _state("CHARGING", session_active=True), _state(session_active=None), None,
-    ] + [_state()] * 8
+    # ... and anything in that field that is not a plain yes or no
+    not_said = [None, 0, "", [], {}, 1, "false"]
+    fake.states = (
+        [_state(), _state("CHARGING", session_active=True)]
+        + [_state(session_active=value) for value in not_said]
+        + [None]
+        + [_state()] * 8
+    )
     fake.offer = OFFER
     cs, firmware = await _firmware(hass, fake)
     cs._next_update_check = 0.0
     await cs.coordinator.async_refresh()
     fake.commands.clear()
-    for _ in range(3):
-        with pytest.raises(HomeAssistantError, match="session"):
+    refusals = ["is open, and the update restarts"] + ["did not say"] * (len(not_said) + 1)
+    for refusal in refusals:
+        with pytest.raises(HomeAssistantError, match=refusal):
             await firmware.async_install(None, False)
-    assert [c[0] for c in fake.commands] == ["check"] * 3  # no update was requested
+    assert [c[0] for c in fake.commands] == ["check"] * len(refusals)  # no update requested
     fake.commands.clear()
     fake.offer = None
     with pytest.raises(HomeAssistantError, match="could not ask"):
@@ -1119,6 +1132,124 @@ async def test_install_is_refused_in_a_session_without_an_offer_and_by_the_wallb
         await firmware.async_install(None, False)
     assert [c[0] for c in fake.commands] == ["check", "check", "check", "install"]
     assert cs._update_watch_until == 0.0  # nothing to follow
+    await cs.close()
+
+
+@pytest.mark.parametrize(
+    ("answer", "expected"),
+    [
+        ({"configs": [{"key": "application_version_package", "value": "1.5.4"}]}, "1.5.4"),
+        ({"configs": [{"key": "another", "value": "9"}]}, None),
+        ({"configs": [{"key": "application_version_package", "value": True}]}, None),
+        ({"configs": [{"key": "application_version_package", "value": " "}]}, None),
+        ({"configs": "no list"}, None),
+        ([], None),
+    ],
+)
+async def test_package_version_is_read_from_the_config_answer(aioclient_mock, answer, expected):
+    client = _client(aioclient_mock)
+    aioclient_mock.get(BASE + "/v2/configs/system/application_version_package", json=answer)
+    assert await client.package_version() == expected
+    await client._session.close()
+
+
+@pytest.mark.parametrize(
+    ("raw", "state", "name", "details"),
+    [
+        (None, "IDLE", "No error", {}),  # the wallbox sends no code while it is healthy
+        ("0", "CHARGING", "No error", {}),
+        (None, "UNRECOVERABLE_ERROR", "Unknown error", {}),  # an error state without a code
+        ("0", "DEGRADED", "Unknown error", {}),  # "has some error", says KEBA's description
+        (
+            "855638018", "UNRECOVERABLE_ERROR", "Ground failure",
+            {"code": 855638018, "hex": "0x33000002", "location": "safety",
+             "severity": "critical", "remedy": "Contact support"},
+        ),
+        (
+            "0x12000004", "RECOVER_FROM_ERROR", "High temperature",
+            {"code": 301989892, "hex": "0x12000004", "location": "base I/O",
+             "severity": "system", "remedy": "Restart the wallbox"},
+        ),
+        (553648130, "IDLE", "Power meter failure",
+         {"code": 553648130, "hex": "0x21000002", "location": "metering",
+          "severity": "normal", "remedy": "Unplug the cable"}),
+        # the layout fits, KEBA's table does not name it: the details are still true
+        ("570425351", "IDLE", "Unknown error",
+         {"code": 570425351, "hex": "0x22000007", "location": "metering",
+          "severity": "system", "remedy": "Restart the wallbox"}),
+        ("1140850689", "IDLE", "Unknown error", {"code": 1140850689}),  # location 4
+        ("855703554", "IDLE", "Unknown error", {"code": 855703554}),  # reserved digits set
+        ("17", "IDLE", "Unknown error", {"code": 17}),
+        ("-5", "IDLE", "Unknown error", {"code": -5}),
+        ("E-Stop", "IDLE", "Unknown error", {"code": "E-Stop"}),
+    ],
+)
+def test_error_code_is_named_by_kebas_table_and_nothing_is_guessed(raw, state, name, details):
+    assert station.decode_error(raw, state) == (name, details)
+
+
+async def test_error_and_firmware_sensors_show_what_the_wallbox_reports(hass):
+    from custom_components.keba_kecontact_p40 import sensor as sensor_platform
+
+    fake = FakeApi()
+    fake.states = [
+        _state(firmware_version="5.0.3", firmware_version_metering="1.2.2",
+               firmware_version_safety="3.1.3"),
+        _state("UNRECOVERABLE_ERROR", error_code="855638018"),
+    ]
+    cs = _station(hass, fake)
+    cs._device_info = api.P40DeviceInfo(device_id="1", sw_version="2.5.1")
+    entities = []
+    await sensor_platform.async_setup_entry(
+        hass, SimpleNamespace(runtime_data=cs), lambda found, update=False: entities.extend(found)
+    )
+    by_name = {e.entity_description.name: e for e in entities}
+
+    async def shown(*names):
+        await cs.coordinator.async_refresh()
+        for name in names:
+            await by_name[name].async_update()
+        return [by_name[name].native_value for name in names]
+
+    assert await shown(
+        "Error", "Base I/O firmware", "Metering firmware", "Safety firmware", "REST API version"
+    ) == ["No error", "5.0.3", "1.2.2", "3.1.3", "2.5.1"]
+    assert by_name["Error"].extra_state_attributes == {}
+    assert by_name["Base I/O firmware"].entity_description.key == "Firmware Version"  # same entity
+    assert await shown("Error", "Error Code") == ["Ground failure", "855638018"]
+    assert by_name["Error"].extra_state_attributes["remedy"] == "Contact support"
+    await cs.close()
+
+
+async def test_device_firmware_follows_the_package_after_the_wallbox_was_away(hass):
+    fake = FakeApi()
+    fake.states = [_state(), _state(), None, _state(), _state(), None] + [_state()] * 4
+    cs = _station(hass, fake)
+    cs._device_info = api.P40DeviceInfo(device_id="1", sw_version="2.5.1")
+    registry = dr.async_get(hass)
+    device = registry.async_get_or_create(
+        config_entry_id=cs.coordinator.config_entry.entry_id,
+        identifiers={(DOMAIN, "1")},
+        sw_version="2.5.1",  # what versions up to 5.5.0 wrote there: the REST API's
+    )
+
+    async def after(polls):
+        for _ in range(polls):
+            await cs.coordinator.async_refresh()
+        return registry.async_get(device.id).sw_version, fake.package_reads
+
+    assert await after(2) == ("1.5.4", 1)  # read once, not with every poll
+    fake.package, fake.rest_api = "1.6.0", "2.6.0"  # updated from the KEBA app: it restarts
+    assert await after(1) == ("1.5.4", 1)
+    assert await after(2) == ("1.6.0", 2)
+    assert cs.get_value("REST API version") == "2.6.0"
+    fake.package = None  # it does not say: the last answer stays
+    assert await after(3) == ("1.6.0", 3)
+    # it is asked again in an hour, not with every poll
+    wait = cs._versions_due - station.time.monotonic()
+    assert station.UPDATE_RETRY - 60 < wait <= station.UPDATE_RETRY
+    fake.package, cs._versions_due = "1.6.1", 0.0  # the hour is over
+    assert await after(2) == ("1.6.1", 4)
     await cs.close()
 
 
@@ -1612,6 +1743,7 @@ async def test_setup_takes_over_old_entry_and_keeps_entity_ids(
     assert moved_device.identifiers == {(DOMAIN, serial)}
     assert moved_device.name_by_user == "Wallbox"
     assert len(dev_reg.devices) == 1  # no second device next to the old one
+    assert moved_device.sw_version == "1.5.4"  # the software package, not the REST API's version
     assert new.pref_disable_polling
     # the entities, by unique ID, that the combined integration created for a P40, without
     # the two that never showed a value of their own
@@ -1621,6 +1753,8 @@ async def test_setup_takes_over_old_entry_and_keeps_entity_ids(
     added_since = {  # what versions 5.4 and 5.5 have on top
         ("button", "start_charging"), ("button", "stop_charging"),
         ("switch", "In service"), ("number", "Power limit"), ("update", "Firmware"),
+        ("sensor", "Error"), ("sensor", "Metering firmware"), ("sensor", "Safety firmware"),
+        ("sensor", "REST API version"),
     }
     assert created == {
         (d, f"{DOMAIN}-{serial}-{key}")

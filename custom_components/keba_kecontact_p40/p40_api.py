@@ -78,6 +78,8 @@ class P40WallboxState:
     x11active: bool | None = None
     x12active: bool | None = None
     permanently_locked: bool | None = None
+    firmware_version_metering: str | None = None
+    firmware_version_safety: str | None = None
 
 
 @dataclass
@@ -354,24 +356,28 @@ class P40ApiClient:
             _LOGGER.warning("Error during request to /serialnumber: %s", err)
         return None
 
-    async def get_device_info(self) -> P40DeviceInfo | None:
-        """Get device information."""
-        serial_number = await self.reported_serial()
-        session = self._session
-
-        # Get version info - Note: /version returns a JSON string (e.g., "2.3.0-SNAPSHOT")
+    async def api_version(self) -> str:
+        """The version of the REST API, e.g. "2.5.1"; "" when the wallbox does not say."""
         version = ""
         try:
             async with asyncio.timeout(API_TIMEOUT):
-                async with session.get(f"{self._base_url}/version", ssl=self._ssl, allow_redirects=False) as response:
+                async with self._session.get(
+                    f"{self._base_url}/version", ssl=self._ssl, allow_redirects=False
+                ) as response:
                     if response.status == 200:
-                        version = await response.json()  # Returns a JSON string
+                        version = await response.json()  # a JSON string
                     else:
                         _LOGGER.warning(
                             "Request to /version failed with status %s", response.status
                         )
         except (asyncio.TimeoutError, aiohttp.ClientError, ValueError) as err:
             _LOGGER.warning("Error during request to /version: %s", err)
+        return version if isinstance(version, str) else ""
+
+    async def get_device_info(self) -> P40DeviceInfo | None:
+        """Get device information."""
+        serial_number = await self.reported_serial()
+        version = await self.api_version()
 
         # The host's wallbox, from a request that needs the login: its model, and its serial
         # number where /serialnumber gave none. Without it this is no usable connection.
@@ -447,7 +453,9 @@ class P40ApiClient:
             phase_used=data.get("phaseUsed"),
             ip_address=data.get("ipAddress", ""),
             model=data.get("model"),
-            firmware_version=data.get("firmwareVersion"),
+            firmware_version=data.get("firmwareVersion"),  # of the base I/O board
+            firmware_version_metering=data.get("firmwareVersionMetering"),
+            firmware_version_safety=data.get("firmwareVersionSafety"),
             error_code=data.get("errorCode"),
             alias=data.get("alias"),
             x2active=data.get("x2active"),
@@ -523,9 +531,20 @@ class P40ApiClient:
         result = await self._request("PUT", "/v2/configs/lmgmt/", json_data)
         return self._accepted(result)
 
-    async def package_version(self) -> dict | None:
-        """The installed software package: {"configs": [{"key": ..., "value": "1.5.4"}]}."""
-        return await self._request("GET", "/v2/configs/system/application_version_package")
+    async def package_version(self) -> str | None:
+        """The installed software package, e.g. "1.5.4": what KEBA calls the firmware version
+        and what an update replaces. None when the wallbox does not say."""
+        result = await self._request("GET", "/v2/configs/system/application_version_package")
+        pairs = result.get("configs") if isinstance(result, dict) else None
+        value = next(
+            (
+                pair.get("value")
+                for pair in (pairs if isinstance(pairs, list) else [])
+                if isinstance(pair, dict) and pair.get("key") == "application_version_package"
+            ),
+            None,
+        )
+        return value.strip() if isinstance(value, str) and value.strip() else None
 
     async def check_update(self, language: str = "en") -> dict | None:
         """Have the wallbox ask KEBA's portal for an update, as the KEBA app does.

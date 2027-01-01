@@ -34,7 +34,9 @@ class KebaBaseEntity(Entity):
             manufacturer=cs_info.manufacturer,
             model=cs_info.model,
             name=f"{cs_info.manufacturer} {cs_info.model}",
-            sw_version=cs_info.sw_version,
+            # The software package, as the KEBA app shows it; the REST API version and the
+            # boards' firmware are diagnostic sensors
+            sw_version=self._charging_station.package_version,
             configuration_url=cs_info.webconfigurl,
         )
 

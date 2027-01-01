@@ -198,8 +198,12 @@ KEY = "KC-P40-16EU0-C6S1AM00-LS1R1101BL0-BK00"
         ("KC-P40-32EU0-C613AMP0-LS1R1111BL0-BK00", "KeContact P40 Pro (7.4 kW, cable)"),
         ("KC-P40-32EU0-C6S3ALP0-LS1R1101BL0-BK00", "KeContact P40 Pro (22 kW, cable)"),
         ("KC-P40-32EU0-C633ALP0-LS1R1111BL0-CL00", "KeContact P40 Pro (22 kW, cable)"),
-        # as shops list it: a socket model with the PLC module that is sold as a P40
+        # as shops list them: 16 A models with the PLC module are sold as a P40
         ("KC-P40-16EU0-S0S3AMP0-LS1R1101BL0-BK00", "KeContact P40 (11 kW, socket)"),
+        ("KC-P40-16EU0-C6S1AMP0-LS1R1101BL0-WH00", "KeContact P40 (11 kW, cable)"),
+        ("KC-P40-32EU0-S0S3ALP0-LS1R1111BL0-BK00", "KeContact P40 Pro (22 kW, socket)"),
+        # the company car edition: three phases without switching, no touch button
+        ("KC-P40-16EU0-C631ALP0-LS1R11010L0-WHCC", "KeContact P40 (11 kW, cable)"),
         ("KC-P40-32EU0-R0", "KeContact P40 (socket)"),  # cut short: what is there is read
         ("KC-P40-16EU0-", "KeContact P40"),
         ("KC-P40-20EU0-X6X3ALP0", "KeContact P40"),  # values KEBA's table does not name

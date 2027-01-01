@@ -1230,7 +1230,7 @@ async def test_a_wallbox_that_stays_away_after_an_update_is_away_and_not_updatin
     await cs.close()
 
 
-# rejected when it asks for the state, or only when it reads the version after the update
+# rejected when it asks for the state, or only at the check that follows the update's end
 @pytest.mark.parametrize("state_read", [api.P40AuthError("rejected"), None])
 async def test_an_update_is_not_shown_in_progress_once_the_wallbox_rejects_the_login(
     hass, state_read
@@ -1246,7 +1246,7 @@ async def test_an_update_is_not_shown_in_progress_once_the_wallbox_rejects_the_l
     assert firmware.available  # away: the restart
     if not state_read:
         cs._update_watch_until -= station.UPDATE_GRACE  # back, and the update has ended
-        fake.package_version = AsyncMock(side_effect=api.P40AuthError("rejected"))
+        fake.check_update = AsyncMock(side_effect=api.P40AuthError("rejected"))
     heard.reset_mock()
     with pytest.raises(ConfigEntryAuthFailed):  # asks for the password: no further poll follows
         await cs._async_update_data()

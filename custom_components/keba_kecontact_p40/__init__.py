@@ -1,5 +1,6 @@
 """Support for KEBA KeContact P40 charging stations."""
 
+import dataclasses
 import logging
 
 from homeassistant.config_entries import SOURCE_IGNORE, ConfigEntry, ConfigEntryState
@@ -8,9 +9,16 @@ from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryError, ConfigEntryNotReady
 from homeassistant.helpers import device_registry as dr, entity_registry as er
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.util.ssl import get_default_no_verify_context
+
+from keba_kecontact_p40 import (
+    KebaP40AuthError,
+    KebaP40Client,
+    KebaP40Error,
+    certificate_fingerprint,
+)
 
 from .const import CONF_FINGERPRINT, CONF_TAKE_OVER, DOMAIN, OLD_DOMAIN, REMOVED_ENTITIES, bare
-from .p40_api import P40ApiClient, P40AuthError, certificate_fingerprint
 from .p40_charging_station import P40ChargingStation
 
 _LOGGER = logging.getLogger(__name__)
@@ -110,34 +118,33 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     if not fingerprint:
         # Set up before version 5.3: the certificate it shows now is the one to expect
         try:
-            fingerprint = await certificate_fingerprint(host)
-        except (OSError, TimeoutError) as err:
+            fingerprint = await certificate_fingerprint(
+                host, ssl_context=get_default_no_verify_context()
+            )
+        except KebaP40Error as err:
             raise ConfigEntryNotReady(f"{host} not reachable: {err!r}") from err
         hass.config_entries.async_update_entry(
             entry, data={**entry.data, CONF_FINGERPRINT: fingerprint}
         )
 
-    api_client = P40ApiClient(host, async_get_clientsession(hass, verify_ssl=False), fingerprint)
+    api_client = KebaP40Client(
+        host,
+        entry.data.get(CONF_PASSWORD, ""),
+        session=async_get_clientsession(hass, verify_ssl=False),
+        fingerprint=fingerprint,
+    )
     try:
         if not await api_client.is_p40():  # before the password goes to it
             raise ConfigEntryNotReady(f"{host} does not answer like a P40")
-        if not await api_client.login(password=entry.data.get(CONF_PASSWORD, "")):
-            raise ConfigEntryNotReady(f"Failed to authenticate with P40 at {host}")
+        await api_client.login()
 
-        # Get device info to find serial number
+        # The host's own wallbox, by the serial number it reports and its list confirms
         device_info = await api_client.get_device_info()
-        if not device_info:
-            raise ConfigEntryNotReady(f"Failed to get device info from P40 at {host}")
-        if device_info.device_id != bare(entry.unique_id):
-            raise ConfigEntryNotReady(
-                f"{host} is wallbox {device_info.device_id}, not {entry.unique_id}"
-            )
-
-        wallbox = await api_client.get_wallbox(prefer=device_info.device_id)
-        if not wallbox:
-            raise ConfigEntryNotReady(f"No wallbox found on P40 at {host}")
-        serial_number = wallbox.get("serialNumber", device_info.device_id)
-        device_info.device_id = entry.unique_id  # as stored: the entities' IDs are made from it
+        serial_number = device_info.serial_number
+        if serial_number != bare(entry.unique_id):
+            raise ConfigEntryNotReady(f"{host} is wallbox {serial_number}, not {entry.unique_id}")
+        # as stored: the entities' IDs are made from it
+        device_info = dataclasses.replace(device_info, serial_number=entry.unique_id)
 
         # Only now that the login works and this is the same wallbox, and before the
         # first poll, so that two integrations never poll it side by side.
@@ -148,7 +155,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         await charging_station.initialize(device_info)
     except Exception as exc:
         await api_client.close()
-        if isinstance(exc, P40AuthError):  # starts the flow that asks for the password
+        if isinstance(exc, KebaP40AuthError):  # starts the flow that asks for the password
             raise ConfigEntryAuthFailed(str(exc)) from exc
         if isinstance(exc, (ConfigEntryAuthFailed, ConfigEntryNotReady)):
             raise

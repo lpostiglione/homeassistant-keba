@@ -4,16 +4,14 @@ Needs: pytest-homeassistant (not next to pytest-homeassistant-custom-component).
 """
 
 import asyncio
-import hashlib
+import dataclasses
 import json
-import logging
 import time
 from datetime import datetime, timezone
 from ipaddress import ip_address
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
-import aiohttp
 import pytest
 from homeassistant.config_entries import ConfigEntryDisabler, ConfigEntryState, ConfigFlow
 from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError
@@ -27,13 +25,10 @@ from pytest_homeassistant.common import (
     mock_integration,
     mock_platform,
 )
-from pytest_homeassistant.test_util.aiohttp import AiohttpClientMockResponse
-from yarl import URL
 
-from custom_components.keba_kecontact_p40 import (
-    p40_api as api,
-    p40_charging_station as station,
-)
+import keba_kecontact_p40 as api
+
+from custom_components.keba_kecontact_p40 import p40_charging_station as station
 from custom_components.keba_kecontact_p40.const import DOMAIN, OLD_DOMAIN
 from custom_components.keba_kecontact_p40.diagnostics import async_get_config_entry_diagnostics
 
@@ -41,25 +36,15 @@ PKG = "custom_components.keba_kecontact_p40"
 BASE = "https://wb:8443"
 
 
-def _session(status, end_date=None, sid=1, energy=0):
-    return api.P40SessionInfo(
-        id=sid, wallbox_number=1, wallbox_serial_number="1", wallbox_alias=None, status=status,
-        starting_meter_value=0, start_date=0, energy_consumed=energy, energy_consumed_in_kwh=None,
-        duration=None, token_id=None, ending_meter_value=None, end_date=end_date,
-        termination_reason=None, transaction_token=None,
-    )
+def _session(status, end_date=None, sid=1, energy=0, **more):
+    return api.Session.from_api({
+        "id": sid, "wallboxSerialNumber": "1", "status": status, "startingMeterValue": 0,
+        "startDate": 0, "energyConsumed": energy, "endDate": end_date,
+    } | more)
 
 
-def _client(http):
-    client = api.P40ApiClient("wb", session=http.create_session(asyncio.get_running_loop()))
-    client._access_token, client._refresh_token = "old", "refresh"
-    client._username, client._password = "admin", "pw"
-    return client
-
-
-def _calls(http, method, path):
-    """The (method, url, json, headers) of each matching request the client made."""
-    return [c for c in http.mock_calls if (c[0].upper(), c[1]) == (method, URL(BASE + path))]
+def _info(**kwargs):
+    return api.DeviceInfo(**{"serial_number": "1", "model": "", "api_version": None, "url": ""} | kwargs)
 
 
 def test_backoff_doubles_to_cap_and_resets():
@@ -79,349 +64,16 @@ def test_split_sessions_picks_active_and_last_closed():
     assert station.split_sessions([]) == (None, None)
 
 
-@pytest.mark.asyncio
-async def test_concurrent_refreshes_hit_the_wallbox_once(aioclient_mock):
-    client = _client(aioclient_mock)
-
-    async def answer_later(method, url, data):
-        await asyncio.sleep(0)  # the second refresh must arrive while the first is in flight
-        return AiohttpClientMockResponse(method, url, json={"accessToken": "new"})
-
-    aioclient_mock.post(BASE + "/v2/jwt/refresh", side_effect=answer_later)
-    results = await asyncio.gather(
-        client._refresh_access_token("old"), client._refresh_access_token("old")
-    )
-    assert results == [True, True]
-    assert len(_calls(aioclient_mock, "POST", "/v2/jwt/refresh")) == 1
-    assert not _calls(aioclient_mock, "POST", "/v2/jwt/login")
-    assert client._access_token == "new" and client._refresh_token == "refresh"
-    await client._session.close()
-
-
-@pytest.mark.asyncio
-async def test_rate_limited_refresh_does_not_log_in_again(aioclient_mock):
-    client = _client(aioclient_mock)
-    aioclient_mock.post(BASE + "/v2/jwt/refresh", status=503, text="<html>nginx</html>")
-    assert await client._refresh_access_token("old") is False
-    assert not _calls(aioclient_mock, "POST", "/v2/jwt/login")
-    await client._session.close()
-
-
-@pytest.mark.asyncio
-async def test_rejected_refresh_token_logs_in_again(aioclient_mock):
-    client = _client(aioclient_mock)
-    aioclient_mock.post(BASE + "/v2/jwt/refresh", status=401, json={"msg": "Token has expired"})
-    aioclient_mock.post(BASE + "/v2/jwt/login", json={"accessToken": "a2", "refreshToken": "r2"})
-    assert await client._refresh_access_token("old") is True
-    assert (client._access_token, client._refresh_token) == ("a2", "r2")
-    await client._session.close()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("serial", "version", "expected"),
-    [
-        ((200, '"12345678"'), None, True),
-        ((500, "Internal Server Error"), (200, '"2.5.0"'), True),  # firmware 2.4.0
-        ((200, "<html>Sign in</html>"), (200, "<html>Sign in</html>"), False),
-        ((401, ""), (401, ""), False),
-        ((404, ""), (404, ""), False),
-    ],
-)
-async def test_is_p40_reads_the_answer_not_only_the_status(
-    aioclient_mock, serial, version, expected
-):
-    client = _client(aioclient_mock)
-    for path, answer in (("/serialnumber", serial), ("/version", version)):
-        if answer:
-            aioclient_mock.get(BASE + path, status=answer[0], text=answer[1])
-    assert await client.is_p40() is expected
-    await client._session.close()
-
-
-async def test_get_wallbox_prefers_the_serial_it_is_given(aioclient_mock):
-    client = _client(aioclient_mock)
-    aioclient_mock.get(
-        BASE + "/v2/wallboxes", json={"wallboxes": [{"serialNumber": "1"}, {"serialNumber": "2"}]}
-    )
-    assert (await client.get_wallbox(prefer="2"))["serialNumber"] == "2"
-    # Commands go to the wallbox found here: never to a guess among several
-    assert await client.get_wallbox(prefer="9") is None
-    assert await client.get_wallbox() is None
-    aioclient_mock.clear_requests()
-    aioclient_mock.get(BASE + "/v2/wallboxes", json={"wallboxes": [{"serialNumber": "1"}]})
-    assert await client.get_wallbox(prefer="9") is None  # the only one, but another wallbox
-    assert (await client.get_wallbox())["serialNumber"] == "1"
-    await client._session.close()
-
-
-@pytest.mark.parametrize(
-    ("serial", "wallboxes", "expected"),
-    [
-        ((200, "1"), (200, [{"serialNumber": "1", "model": "M"}]), ("1", "M")),
-        ((200, '"1"'), (200, [{"serialNumber": "1", "model": "M"}]), ("1", "M")),  # JSON string
-        ((200, "2"), (200, [{"serialNumber": "1"}, {"serialNumber": "2", "model": "M"}]), ("2", "M")),
-        ((500, ""), (200, [{"serialNumber": "1", "model": "M"}]), ("1", "M")),  # firmware 2.4.0
-        # which of several is the host's own cannot be told: no identity from a guess
-        ((500, ""), (200, [{"serialNumber": "1"}, {"serialNumber": "2"}]), None),
-        ((200, "9"), (200, [{"serialNumber": "1"}, {"serialNumber": "2"}]), None),
-        # the serial number is public; without the request that needs the login it is no proof
-        ((200, "9"), (200, [{"serialNumber": "1"}]), None),  # the only one, but another one
-        ((200, "1"), (500, []), None),
-        ((200, "1"), (200, []), None),
-    ],
-)
-async def test_device_identity_needs_the_wallbox_it_names(aioclient_mock, serial, wallboxes, expected):
-    client = _client(aioclient_mock)
-    aioclient_mock.get(BASE + "/serialnumber", status=serial[0], text=serial[1])
-    aioclient_mock.get(BASE + "/version", text='"2.5.1"')
-    aioclient_mock.get(BASE + "/v2/wallboxes", status=wallboxes[0], json={"wallboxes": wallboxes[1]})
-    aioclient_mock.get(BASE + "/v2/configs/system/device_info", status=500)
-    aioclient_mock.get(BASE + "/v2/configs/network", status=500)
-    info = await client.get_device_info()
-    assert (info and (info.device_id, info.model)) == expected
-    # what only the device page shows is left empty by a wallbox that does not say
-    assert info is None or (info.hw_version, info.mac_addresses) == (None, ())
-    await client._session.close()
-
-
 KEY = "KC-P40-16EU0-C6S1AM00-LS1R1101BL0-BK00"
-
-
-@pytest.mark.parametrize(
-    ("model", "words"),
-    [
-        # keys and descriptions as KEBA's product overviews pair them
-        (KEY, "KeContact P40 Black (11kW-3phase | cable 6m | BLE-WLAN | RFID | MID)"),
-        (
-            "KC-P40-16EU0-C6S1AE00-LS1R1101BL0-WH00",
-            "KeContact P40 White (11kW-3phase | cable 6m | BLE-WLAN | RFID)",
-        ),
-        (  # 32 A, and no Pro
-            "KC-P40-32EU0-C613AM00-LS1R1101BL0-WH00",
-            "KeContact P40 White (7.4kW-1phase | cable 6m | BLE-WLAN | RFID | MID)",
-        ),
-        (
-            "KC-P40-32EU0-C613AMP0-LS1R1111BL0-BK00",
-            "KeContact P40 Pro Black (7.4kW-1phase | cable 6m | BLE-WLAN-LTE | RFID-15118 | MID)",
-        ),
-        (
-            "KC-P40-32EU0-C6S3ALP0-LS1R1101BL0-WH00",
-            "KeContact P40 Pro White (22kW-3phase | cable 6m | BLE-WLAN | RFID-15118 | MessEV)",
-        ),
-        # as shops list them: 16 A models with the PLC module are sold as a P40
-        (
-            "KC-P40-16EU0-S0S3AEP0-LS1R1101BL0-WH00",
-            "KeContact P40 White (11kW-3phase | socket | BLE-WLAN | RFID-15118)",
-        ),
-        (
-            "KC-P40-32EU0-S0S3ALP0-LS1R1111BL0-BK00",
-            "KeContact P40 Pro Black (22kW-3phase | socket | BLE-WLAN-LTE | RFID-15118 | MessEV)",
-        ),
-        (  # the company car edition: three phases without switching, no touch button
-            "KC-P40-16EU0-C631ALP0-LS1R11010L0-WHCC",
-            "KeContact P40 White Dienstwagen (11kW-3phase | cable 6m | BLE-WLAN | RFID-15118 | MessEV)",
-        ),
-        # the key of KEBA's Modbus guide: a colour code the overviews do not name
-        (
-            "KC-P40-32EU0-C633ALP0-LS1R1111BL0-CL00",
-            "KeContact P40 Pro (22kW-3phase | cable 6m | BLE-WLAN-LTE | RFID-15118 | MessEV)",
-        ),
-        # cut short, or with values KEBA's table does not name: what is there is read
-        ("KC-P40-32EU0-R0", "KeContact P40 (socket)"),
-        ("KC-P40-16EU0-N0S1", "KeContact P40 (11kW-3phase | cable)"),  # no cable attached
-        ("KC-P40-16EU0-", "KeContact P40"),
-        ("KC-P40-20EU0-X9X3AXP0-0000000-ZZ", "KeContact P40"),
-        ("KC-P30-16EU0-C6", "KC-P30-16EU0-C6"),  # another family: as it is
-        ("KEBA P40", "KEBA P40"),
-        ("", ""),
-    ],
-)
-def test_the_product_key_reads_as_a_model_in_words(model, words):
-    assert api.P40DeviceInfo(device_id="1", model=model).model_name == words
-
-
-async def test_the_device_page_gets_revision_and_the_addresses_in_use(aioclient_mock):
-    client = _client(aioclient_mock)
-    aioclient_mock.get(BASE + "/serialnumber", text="1")
-    aioclient_mock.get(BASE + "/version", text='"2.6.0"')
-    aioclient_mock.get(BASE + "/v2/wallboxes", json={"wallboxes": [{"serialNumber": "1", "model": KEY}]})
-    aioclient_mock.get(
-        BASE + "/v2/configs/system/device_info",
-        json={"configs": [{"key": "revision", "value": "07"}, {"key": "wallboxmodel", "value": KEY}]},
-    )
-    up = "UP,BROADCAST,RUNNING,MULTICAST"
-    aioclient_mock.get(
-        BASE + "/v2/configs/network",
-        json={"data": [
-            {"name": "eth0", "state": up, "ipv4Addr": "192.0.2.7", "macAddr": "00:60:B5:00:00:01"},
-            {"name": "lo", "state": "UP,LOOPBACK,RUNNING", "ipv4Addr": "127.0.0.1", "macAddr": "00:00:00:00:00:00"},
-            # not connected, but its own too: the list does not change with the connection
-            {"name": "wlan0", "state": "BROADCAST,MULTICAST", "ipv4Addr": None, "macAddr": "00:60:B5:00:00:02"},
-            {"name": "eth1", "state": up, "ipv4Addr": "192.0.2.8", "macAddr": "not an address"},
-            {"name": "eth2", "state": up, "ipv4Addr": "192.0.2.9", "macAddr": None},
-            "no interface",
-        ]},
-    )
-    info = await client.get_device_info()
-    assert (info.hw_version, info.mac_addresses) == (
-        "07", ("00:60:b5:00:00:01", "00:60:b5:00:00:02"),
-    )
-    assert api.network_macs({"data": "none"}) == api.network_macs([]) == ()
-    await client._session.close()
-
-
-async def test_login_without_a_token_is_no_login_and_its_answer_is_not_logged(
-    aioclient_mock, caplog
-):
-    client = _client(aioclient_mock)
-    aioclient_mock.post(BASE + "/v2/jwt/login", json={"msg": "ok"})
-    aioclient_mock.post(BASE + "/v2/jwt/refresh", json={"msg": "ok"})
-    assert await client.login(password="pw") is False
-    assert await client._refresh_access_token("old") is False
-    # The token in use stays: without one, no later request would be sent to log in again
-    assert (client._access_token, client._refresh_token) == ("old", "refresh")
-    aioclient_mock.clear_requests()
-    aioclient_mock.post(BASE + "/v2/jwt/login", content=b'\xff{"accessToken": "TOKEN-A"}')
-    assert await client.login(password="pw") is False
-    assert "TOKEN-A" not in caplog.text  # a decoding error quotes the whole answer
-    await client._session.close()
-
-
-@pytest.mark.parametrize(("status", "rejected"), [(401, True), (503, False), (500, False)])
-async def test_login_tells_a_rejected_password_from_a_wallbox_that_fails(
-    aioclient_mock, caplog, status, rejected
-):
-    client = _client(aioclient_mock)
-    aioclient_mock.post(BASE + "/v2/jwt/login", status=status, text="secret answer")
-    if rejected:
-        with pytest.raises(api.P40AuthError):
-            await client.login(password="pw")
-    else:
-        assert await client.login(password="pw") is False  # tried again later
-    assert "secret answer" not in caplog.text
-    await client._session.close()
-
-
-async def test_rejected_password_while_polling_raises_and_logout_survives_it(aioclient_mock):
-    client = _client(aioclient_mock)
-    aioclient_mock.get(BASE + "/v2/wallboxes/1", status=401)
-    aioclient_mock.post(BASE + "/v2/jwt/logout", status=401)
-    aioclient_mock.post(BASE + "/v2/jwt/refresh", status=401)
-    aioclient_mock.post(BASE + "/v2/jwt/login", status=401)
-    with pytest.raises(api.P40AuthError):
-        await client.get_wallbox_state("1")
-    await client.close()  # unloading the entry must not fail on it
-    await client._session.close()
-
-
-async def test_an_answer_that_is_no_json_is_a_failed_request(aioclient_mock):
-    client = _client(aioclient_mock)
-    aioclient_mock.get(BASE + "/v2/configs/lmgmt/", text="<html>maintenance</html>")
-    assert await client.get_load_management_config() is None
-    await client._session.close()
-
-
-async def test_start_charging_sends_the_token_as_query_parameter(aioclient_mock, caplog):
-    caplog.set_level(logging.DEBUG)
-    client = _client(aioclient_mock)
-    aioclient_mock.post(BASE + "/v2/wallboxes/1/start-charging", json={"serialNumber": "1"})
-    assert await client.start_charging("1", "A2D80F8E") is True
-    method, url, body, _ = aioclient_mock.mock_calls[-1]
-    assert (dict(url.query), body) == ({"id": "A2D80F8E"}, None)
-    assert await client.start_charging("1") is True
-    assert not aioclient_mock.mock_calls[-1][1].query
-
-    # The token is a credential: not in the log, also not when a request fails or lists it
-    aioclient_mock.clear_requests()
-    aioclient_mock.post(  # aiohttp's errors quote the URL of the request
-        BASE + "/v2/wallboxes/1/start-charging",
-        exc=aiohttp.ClientError(f"url='{BASE}/v2/wallboxes/1/start-charging?id=A2D80F8E'"),
-    )
-    assert await client.start_charging("1", "A2D80F8E") is False
-    aioclient_mock.get(BASE + "/v2/sessions", json={"sessions": [{"id": 7, "tokenId": "A2D80F8E"}]})
-    assert [s.token_id for s in await client.get_sessions("1")] == ["A2D80F8E"]
-    assert "Error during request" in caplog.text and "A2D80F8E" not in caplog.text
-    await client._session.close()
-
-
-async def test_failed_session_request_and_left_out_readings_are_not_empty_answers(aioclient_mock):
-    client = _client(aioclient_mock)
-    aioclient_mock.get(BASE + "/v2/sessions", status=500, text="Internal Server Error")
-    assert await client.get_sessions("1") is None
-    aioclient_mock.get(
-        BASE + "/v2/wallboxes/1",
-        json={"serialNumber": "1", "state": "IDLE", "meter": {"lines": []}},
-    )
-    state = await client.get_wallbox_state("1")
-    meter = state.meter
-    assert (meter.meter_value, meter.total_active_power, meter.current_offered) == (None,) * 3
-    # Flags the wallbox leaves out are unknown, not "off"
-    assert (state.vehicle_plugged, state.session_active, state.x11active) == (None,) * 3
-    assert (state.phase_used, state.model) == (None, None)  # not an empty text
-    assert state.max_phases is None  # not three: the power limit is reckoned from it
-    session = client._parse_session({})
-    assert (session.id, session.energy_consumed) == (None, None)  # not session 0 with 0 Wh
-    aioclient_mock.clear_requests()
-    aioclient_mock.get(BASE + "/v2/wallboxes/1", json={"serialNumber": "1"})
-    assert await client.get_wallbox_state("1") is None  # no state: not an answer to show
-    await client._session.close()
-
-
-async def test_start_and_stop_take_only_the_wallbox_they_asked_as_a_yes(aioclient_mock):
-    client = _client(aioclient_mock)
-    for command in ("start-charging", "stop-charging"):
-        aioclient_mock.post(BASE + f"/v2/wallboxes/1/{command}", json={"serialNumber": "2"})
-    assert await client.start_charging("1") is False
-    assert await client.stop_charging("1") is False
-    await client._session.close()
-
-
-@pytest.mark.parametrize(
-    ("status", "answer", "accepted"),
-    [
-        (200, {"acceptStatus": "ACCEPTED", "status": 200}, True),
-        (200, {"acceptStatus": "REJECTED", "status": 200}, False),
-        (200, {}, False),
-        (200, {"status": 400, "msg": "failed"}, False),
-        (200, False, False),
-        (400, {"acceptStatus": "FAILED", "status": 400}, False),
-        (501, {"msg": "not implemented"}, False),
-    ],
-)
-async def test_a_command_counts_only_when_the_wallbox_accepts_it(
-    aioclient_mock, status, answer, accepted
-):
-    client = _client(aioclient_mock)
-    aioclient_mock.put(BASE + "/v2/configs/lmgmt/", status=status, json=answer)
-    aioclient_mock.post(BASE + "/v2/wallboxes/1/unlock", status=status, json=answer)
-    aioclient_mock.post(BASE + "/v2/wallboxes/1/stop-charging", status=status, json=answer)
-    aioclient_mock.post(BASE + "/v2/systems/reboot", status=status, json=answer)
-    configs = [{"key": "max_available_current", "value": 10000}]
-    assert await client.set_load_management_config(configs) is accepted
-    assert aioclient_mock.mock_calls[-1][2] == {"configs": configs}
-    assert await client.unlock_socket("1") is accepted
-    assert await client.stop_charging("1") is accepted
-    assert await client.reboot() is accepted
-    await client._session.close()
-
-
-async def test_close_logs_out_with_refresh_token(aioclient_mock):
-    client = _client(aioclient_mock)
-    aioclient_mock.post(BASE + "/v2/jwt/logout", json={"acceptStatus": "ACCEPTED"})
-    await client.close()
-    ((_, _, body, headers),) = _calls(aioclient_mock, "POST", "/v2/jwt/logout")
-    assert body == {"refreshToken": "refresh"}
-    assert headers["Authorization"] == "Bearer old"
-    assert not client._session.closed  # the session is the caller's: the client leaves it open
-    await client._session.close()
-    assert client._access_token is None and client._refresh_token is None
 
 
 # --- coordinator (needs pytest-homeassistant for the `hass` fixture) ---
 
 class FakeApi:
-    """Stand-in for P40ApiClient: scripted wallbox answers, counts calls."""
+    """Stand-in for KebaP40Client: scripted wallbox answers, counts calls.
+
+    As the client does, it raises where the script says a request fails or is refused.
+    """
 
     def __init__(self):
         self.states = []  # popped per poll; None = wallbox failed
@@ -437,6 +89,8 @@ class FakeApi:
         self.update_states = []  # popped per status read of a requested update
         self.status_reads = 0
 
+    serial = "1"  # the wallbox every request has to name: as it reports it, without quotes
+
     async def package_version(self):
         self.package_reads = getattr(self, "package_reads", 0) + 1
         return self.package
@@ -449,62 +103,79 @@ class FakeApi:
     async def check_update(self, language="en"):
         self.commands.append(("check", language))
         await asyncio.sleep(0)  # the portal takes its time: other calls run meanwhile
-        return self.offer
+        return self._answer(self.offer) or None  # the client's "nothing newer" is None
+
+    @staticmethod
+    def _answer(scripted):
+        """What the script says a read answers. None there: the request fails."""
+        if scripted is None:
+            raise api.KebaP40Error("no valid answer")
+        if isinstance(scripted, Exception):
+            raise scripted
+        return scripted
 
     async def request_update(self, offer):
-        return await self._command("install", offer)
+        await self._command("install", offer)
 
     async def update_status(self):
         self.status_reads += 1
-        return self.update_states.pop(0) if self.update_states else {"updateProcessStatus": "INSTALLED"}
+        return self._answer(
+            self.update_states.pop(0) if self.update_states else {"updateProcessStatus": "INSTALLED"}
+        )
 
-    async def get_wallbox_state(self, serial):
-        state = self.states.pop(0)
-        if isinstance(state, Exception):
-            raise state
-        return state
+    async def get_wallbox(self, serial):
+        assert serial == self.serial, serial
+        return self._answer(self.states.pop(0))
 
-    async def get_load_management_config(self, key=None):
-        if self.limit is None:
-            return None
-        return {"configs": [
-            {"key": "max_available_current", "value": self.limit},
+    async def get_load_management(self):
+        return api.LoadManagement.from_api({"configs": [
+            {"key": "max_available_current", "value": self._answer(self.limit)},
             {"key": "nominal_voltage", "value": self.voltage},
-        ]}
+        ]})
 
     async def get_sessions(self, serial, limit=10, **kwargs):
+        assert serial == self.serial, serial
         self.session_calls += 1
-        return self.sessions
+        return self._answer(self.sessions)
 
     async def _command(self, *args):
         self.commands.append(args)
         if isinstance(self.commands_ok, Exception):
             raise self.commands_ok
-        return self.commands_ok
+        if not self.commands_ok:
+            raise api.KebaP40RejectedError("refused")
 
-    start_charging = stop_charging = unlock_socket = set_load_management_config = _command
-    change_availability = _command
+    def _named(name, of_wallbox=True):
+        """A command that is recorded under its name: several take the same arguments."""
+        async def command(self, *args):
+            assert not of_wallbox or args[0] == self.serial, args
+            await self._command(name, *args)
+
+        return command
+
+    start_charging, stop_charging = _named("start_charging"), _named("stop_charging")
+    unlock, set_availability = _named("unlock"), _named("set_availability")
+    set_load_management = _named("set_load_management", of_wallbox=False)
 
     async def reboot(self):
         if isinstance(self.commands_ok, Exception):
             raise self.commands_ok
-        return self.reboot_ok
+        if not self.reboot_ok:
+            raise api.KebaP40RejectedError("refused")
 
 
 def _state(state="IDLE", **kwargs):
-    values = dict(
-        number=1, serial_number="1", state=state, vehicle_plugged=False, authorization_enabled=False,
-        session_active=False, meter=None, max_phases=3, max_current=16000, phase_used="",
-        ip_address="", model="", firmware_version=None, error_code=None, alias=None,
-    )
-    return api.P40WallboxState(**values | kwargs)
+    """A wallbox as the client reads it from the answer. `kwargs` replace fields of it."""
+    wallbox = api.Wallbox.from_api({
+        "number": 1, "serialNumber": "1", "state": state, "vehiclePlugged": False,
+        "authorizationEnabled": False, "sessionActive": False, "maxPhases": 3,
+        "maxCurrent": 16000, "phaseUsed": "", "ipAddress": "", "model": "",
+    })
+    return dataclasses.replace(wallbox, **kwargs)
 
 
 def _meter(lines, value=None, offered=None):
-    return api.P40MeterInfo(
-        meter_value=value, total_active_power=None, total_power_factor=None, phases_supported=None,
-        current_offered=offered, temperature=None, lines=lines,
-    )
+    return api.Meter.from_api({"meterValue": value, "currentOffered": offered, "lines": lines})
 
 
 def _station(hass, fake):
@@ -515,7 +186,8 @@ def _station(hass, fake):
 
 async def test_coordinator_backs_off_and_recovers(hass):
     fake = FakeApi()
-    fake.states = [None, None, _state()]
+    # no answer, then one that names no state: not an answer to show either
+    fake.states = [None, _state(None), _state()]
     cs = _station(hass, fake)
     intervals = []
     for _ in range(3):
@@ -530,7 +202,7 @@ async def test_coordinator_backs_off_and_recovers(hass):
 
 async def test_rejected_password_while_polling_asks_for_it_instead_of_retrying(hass):
     fake = FakeApi()
-    fake.states = [api.P40AuthError("rejected")]
+    fake.states = [api.KebaP40AuthError("rejected")]
     cs = _station(hass, fake)
     with pytest.raises(ConfigEntryAuthFailed):  # the coordinator then stops polling
         await cs._async_update_data()
@@ -542,11 +214,11 @@ async def test_rejected_password_on_a_command_asks_for_it_without_waiting_for_a_
     hass, enable_custom_integrations, command
 ):
     fake = FakeApi()
-    fake.commands_ok = api.P40AuthError("rejected")
+    fake.commands_ok = api.KebaP40AuthError("rejected")
     entry = MockConfigEntry(domain=DOMAIN, unique_id="1", data={"host": "wb"})
     entry.add_to_hass(hass)
     cs = station.P40ChargingStation(hass, entry, fake, "1")
-    with pytest.raises(api.P40AuthError):
+    with pytest.raises(HomeAssistantError, match="rejected"):  # an error the user is shown
         await command(cs)
     await hass.async_block_till_done()
     (flow,) = hass.config_entries.flow.async_progress_by_handler(DOMAIN)
@@ -573,11 +245,11 @@ async def test_what_the_wallbox_does_not_say_reads_unknown(hass):
     fake.sessions = []
     fake.states = [
         _state("UNRECOVERABLE_ERROR", vehicle_plugged=None, session_active=None,
-               x11active=None, x2active=True),
+               x11_active=None, x2_active=True),
         _state(session_active=True, meter=_meter([], value=2_500_000)),
     ]
     cs = _station(hass, fake)
-    cs._device_info = api.P40DeviceInfo(device_id="1")
+    cs._device_info = _info()
     lock = KebaLock(cs, LockEntityDescription(key="Authreq"))
     await cs.coordinator.async_refresh()
     await lock.async_update()
@@ -588,7 +260,9 @@ async def test_what_the_wallbox_does_not_say_reads_unknown(hass):
     assert cs.get_value("E pres") is None  # no session known: not 0 kWh
 
     fake.sessions = [_session("PWM_CHARGING")]
-    fake.sessions[0].starting_meter_value = None  # the wallbox left it out
+    fake.sessions[0] = dataclasses.replace(  # the wallbox left it out
+        fake.sessions[0], starting_meter_value_mwh=None
+    )
     await cs.coordinator.async_refresh()
     await lock.async_update()
     assert cs.coordinator.last_update_success and lock.is_locked is False
@@ -706,9 +380,9 @@ async def test_unknown_hardware_limit_leaves_the_number_usable(hass):
     from custom_components.keba_kecontact_p40 import number as number_platform
 
     fake = FakeApi()
-    fake.states = [_state(max_current=None)]
+    fake.states = [_state(max_current_ma=None)]
     cs = _station(hass, fake)
-    cs._device_info = api.P40DeviceInfo(device_id="1")
+    cs._device_info = _info()
     await cs.coordinator.async_refresh()
     assert cs.coordinator.last_update_success
     assert (cs.get_value("Curr HW"), cs.get_value("Max curr %")) == (None, None)
@@ -754,7 +428,7 @@ async def test_power_limit_is_the_current_limit_reckoned_as_the_app_does(
     fake.limit, fake.voltage = limit, voltage
     fake.states = [_state(phase_used=phase_used)] * 2
     cs = _station(hass, fake)
-    cs._device_info = api.P40DeviceInfo(device_id="1")
+    cs._device_info = _info()
     await cs.coordinator.async_refresh()
     assert (cs.get_value("kW per A"), cs.get_value("Power limit")) == (per_ampere, power)
     numbers = []
@@ -777,7 +451,7 @@ async def test_power_limit_is_the_current_limit_reckoned_as_the_app_does(
         assert 16 * per_ampere - 1e-9 <= high < 16 * per_ampere + 0.1
         assert low <= asked <= high
         await numbers[1].async_set_native_value(asked)
-        assert fake.commands == [([{"key": "max_available_current", "value": written}],)]
+        assert fake.commands == [("set_load_management", {"max_available_current": written})]
     await cs.close()
 
 
@@ -810,9 +484,9 @@ async def test_power_limit_guesses_neither_the_phases_nor_a_higher_ceiling(hass)
 
     fake = FakeApi()
     # a 16 A wallbox; then one poll without its limit; then one without any word on phases
-    fake.states = [_state(), _state(max_current=None), _state(max_phases=None)]
+    fake.states = [_state(), _state(max_current_ma=None), _state(max_phases=None)]
     cs = _station(hass, fake)
-    cs._device_info = api.P40DeviceInfo(device_id="1")
+    cs._device_info = _info()
     numbers = []
     await number_platform.async_setup_entry(
         hass, SimpleNamespace(runtime_data=cs), lambda entities, update=False: numbers.extend(entities)
@@ -837,13 +511,12 @@ async def test_the_two_limits_show_the_same_setting_after_either_is_changed(hass
     fake = FakeApi()
     fake.states = [_state(phase_used="L1_L2_L3")] * 3
 
-    async def write(configs):  # a wallbox that keeps what it is told
-        fake.limit = str(configs[0]["value"])
-        return True
+    async def write(values):  # a wallbox that keeps what it is told
+        fake.limit = str(values["max_available_current"])
 
-    fake.set_load_management_config = write
+    fake.set_load_management = write
     cs = _station(hass, fake)
-    cs._device_info = api.P40DeviceInfo(device_id="1")
+    cs._device_info = _info()
     numbers = []
     await number_platform.async_setup_entry(
         hass, SimpleNamespace(runtime_data=cs), lambda entities, update=False: numbers.extend(entities)
@@ -873,7 +546,7 @@ async def test_in_service_is_a_state_of_its_own_and_the_switch_sets_it(hass):
     fake = FakeApi()
     fake.states = [_state(s) for s in ("UNAVAILABLE", "CHARGING", "UNRECOVERABLE_ERROR")] + [_state()] * 3
     cs = _station(hass, fake)
-    cs._device_info = api.P40DeviceInfo(device_id="1")
+    cs._device_info = _info()
     switches = []
     await switch_platform.async_setup_entry(
         hass, SimpleNamespace(runtime_data=cs), lambda entities, update=False: switches.extend(entities)
@@ -887,23 +560,11 @@ async def test_in_service_is_a_state_of_its_own_and_the_switch_sets_it(hass):
     assert seen == [(False, "out of service"), (True, "charging"), (None, "error")]
     await switches[0].async_turn_off()
     await switches[0].async_turn_on()
-    assert fake.commands == [("1", False), ("1", True)]
+    assert fake.commands == [("set_availability", "1", False), ("set_availability", "1", True)]
     fake.commands_ok = False
     with pytest.raises(HomeAssistantError):
         await switches[0].async_turn_off()
     await cs.close()
-
-
-async def test_change_availability_sends_the_state_and_takes_the_wallbox_as_a_yes(aioclient_mock):
-    client = _client(aioclient_mock)
-    path = "/v2/wallboxes/1/change-availability"
-    aioclient_mock.post(BASE + path, json={"serialNumber": "1", "state": "UNAVAILABLE"})
-    assert await client.change_availability("1", False) is True
-    assert _calls(aioclient_mock, "POST", path)[0][2] == {"available": False}
-    aioclient_mock.clear_requests()
-    aioclient_mock.post(BASE + path, status=400, json={"acceptStatus": "REJECTED"})
-    assert await client.change_availability("1", True) is False
-    await client._session.close()
 
 
 async def test_start_and_stop_buttons_send_what_the_lock_sent(hass):
@@ -912,7 +573,7 @@ async def test_start_and_stop_buttons_send_what_the_lock_sent(hass):
     fake = FakeApi()
     fake.states = [_state()] * 3
     cs = _station(hass, fake)
-    cs._device_info = api.P40DeviceInfo(device_id="1")
+    cs._device_info = _info()
     buttons = []
     await button_platform.async_setup_entry(
         hass,
@@ -920,16 +581,9 @@ async def test_start_and_stop_buttons_send_what_the_lock_sent(hass):
         lambda entities, update=False: buttons.extend(entities),
     )
     by_key = {button.entity_description.key: button for button in buttons}
-    sent = []  # by name: stop and socket unlock take the same arguments
-    for name in ("start_charging", "stop_charging", "unlock_socket", "change_availability"):
-        async def record(*args, name=name):
-            sent.append((name, *args))
-            return True
-
-        setattr(fake, name, record)
     await by_key["start_charging"].async_press()  # with the tag the owner stored
     await by_key["stop_charging"].async_press()
-    assert sent == [("start_charging", "1", "0a1b2c3d"), ("stop_charging", "1")]
+    assert fake.commands == [("start_charging", "1", "0a1b2c3d"), ("stop_charging", "1")]
     await cs.close()
 
 
@@ -942,7 +596,7 @@ async def test_the_lock_and_the_current_limit_stay_for_setups_that_have_them_and
     ent_reg = er.async_get(hass)
     ent_reg.async_get_or_create("lock", DOMAIN, f"{DOMAIN}-1-Authreq", config_entry=had_it)
     ent_reg.async_get_or_create("number", DOMAIN, f"{DOMAIN}-1-Curr user", config_entry=had_it)
-    with patch(f"{PKG}.P40ApiClient", SetupApi):
+    with patch(f"{PKG}.KebaP40Client", SetupApi):
         assert await hass.config_entries.async_setup(had_it.entry_id)
         await hass.async_block_till_done()
         assert await hass.config_entries.async_unload(had_it.entry_id)
@@ -976,40 +630,6 @@ OFFER = {
 
 
 @pytest.mark.parametrize(
-    ("status", "answer", "expected"),
-    [
-        (200, OFFER, OFFER),
-        (204, None, {}),  # nothing newer
-        (200, {"acceptStatus": "FAILED", "msg": "Not initialized!"}, None),  # no offer: failed
-        (200, {}, None),  # only 204 says "nothing newer"
-        (503, {"acceptStatus": "FAILED"}, None),
-    ],
-)
-async def test_update_check_tells_no_update_from_a_check_that_failed(
-    aioclient_mock, status, answer, expected
-):
-    client = _client(aioclient_mock)
-    path = "/v2/updates/portal/check"
-    aioclient_mock.post(BASE + path, status=status, json=answer)
-    assert await client.check_update("de") == expected
-    assert _calls(aioclient_mock, "POST", path)[0][2] == {"language": "de"}
-    await client._session.close()
-
-
-async def test_update_request_sends_the_offer_as_the_app_does(aioclient_mock):
-    client = _client(aioclient_mock)
-    aioclient_mock.post(BASE + "/v2/updates/request", json={"acceptStatus": "ACCEPTED"})
-    assert await client.request_update(OFFER | {"version": None}) is True
-    (call,) = _calls(aioclient_mock, "POST", "/v2/updates/request")
-    # without the dates: the wallbox starts at once
-    assert call[2] == {k: v for k, v in OFFER.items() if k not in ("retrieveDate", "installDate")}
-    aioclient_mock.clear_requests()
-    aioclient_mock.post(BASE + "/v2/updates/request", json={"acceptStatus": "REJECTED"})
-    assert await client.request_update(OFFER) is False
-    await client._session.close()
-
-
-@pytest.mark.parametrize(
     ("offer", "expected"),
     [
         (None, None),  # no check has answered
@@ -1027,7 +647,7 @@ async def _firmware(hass, fake):
     from custom_components.keba_kecontact_p40 import update as update_platform
 
     cs = _station(hass, fake)
-    cs._device_info = api.P40DeviceInfo(device_id="1")
+    cs._device_info = _info()
     entities = []
     await update_platform.async_setup_entry(
         hass, SimpleNamespace(runtime_data=cs), lambda found, update=False: entities.extend(found)
@@ -1264,7 +884,7 @@ async def test_a_wallbox_that_stays_away_after_an_update_is_away_and_not_updatin
 
 
 # rejected when it asks for the state, or only at the check that follows the update's end
-@pytest.mark.parametrize("state_read", [api.P40AuthError("rejected"), None])
+@pytest.mark.parametrize("state_read", [api.KebaP40AuthError("rejected"), None])
 async def test_an_update_is_not_shown_in_progress_once_the_wallbox_rejects_the_login(
     hass, state_read
 ):
@@ -1279,7 +899,7 @@ async def test_an_update_is_not_shown_in_progress_once_the_wallbox_rejects_the_l
     assert firmware.available  # away: the restart
     if not state_read:
         cs._update_watch_until -= station.UPDATE_GRACE  # back, and the update has ended
-        fake.check_update = AsyncMock(side_effect=api.P40AuthError("rejected"))
+        fake.check_update = AsyncMock(side_effect=api.KebaP40AuthError("rejected"))
     heard.reset_mock()
     with pytest.raises(ConfigEntryAuthFailed):  # asks for the password: no further poll follows
         await cs._async_update_data()
@@ -1292,9 +912,7 @@ async def test_the_device_entry_names_the_model_in_words_and_keeps_the_key_as_it
     from custom_components.keba_kecontact_p40 import update as update_platform
 
     cs = _station(hass, FakeApi())
-    cs._device_info = api.P40DeviceInfo(
-        device_id="1", model=KEY, hw_version="07", mac_addresses=("00:60:b5:00:00:01",)
-    )
+    cs._device_info = _info(model=KEY, hw_version="07", mac_addresses=("00:60:b5:00:00:01",))
     entities = []
     await update_platform.async_setup_entry(
         hass, SimpleNamespace(runtime_data=cs), lambda found, update=False: entities.extend(found)
@@ -1341,7 +959,8 @@ async def test_install_is_refused_in_a_session_without_an_offer_and_by_the_wallb
     fake.states = (
         [_state(), _state("CHARGING", session_active=True)]
         + [_state(session_active=value) for value in not_said]
-        + [None]
+        # no answer, and one that is no whole wallbox record: its "no session" is not taken
+        + [None, _state(None)]
         + [_state()] * 8
     )
     fake.offer = OFFER
@@ -1349,7 +968,7 @@ async def test_install_is_refused_in_a_session_without_an_offer_and_by_the_wallb
     cs._next_update_check = 0.0
     await cs.coordinator.async_refresh()
     fake.commands.clear()
-    refusals = ["is open, and the update restarts"] + ["did not say"] * (len(not_said) + 1)
+    refusals = ["is open, and the update restarts"] + ["did not say"] * (len(not_said) + 2)
     for refusal in refusals:
         with pytest.raises(HomeAssistantError, match=refusal):
             await firmware.async_install(None, False)
@@ -1372,24 +991,6 @@ async def test_install_is_refused_in_a_session_without_an_offer_and_by_the_wallb
     assert [c[0] for c in fake.commands] == ["check", "check", "check", "install"]
     assert cs._update_watch_until == 0.0  # nothing to follow
     await cs.close()
-
-
-@pytest.mark.parametrize(
-    ("answer", "expected"),
-    [
-        ({"configs": [{"key": "application_version_package", "value": "1.5.4"}]}, "1.5.4"),
-        ({"configs": [{"key": "another", "value": "9"}]}, None),
-        ({"configs": [{"key": "application_version_package", "value": True}]}, None),
-        ({"configs": [{"key": "application_version_package", "value": " "}]}, None),
-        ({"configs": "no list"}, None),
-        ([], None),
-    ],
-)
-async def test_package_version_is_read_from_the_config_answer(aioclient_mock, answer, expected):
-    client = _client(aioclient_mock)
-    aioclient_mock.get(BASE + "/v2/configs/system/application_version_package", json=answer)
-    assert await client.package_version() == expected
-    await client._session.close()
 
 
 @pytest.mark.parametrize(
@@ -1437,7 +1038,7 @@ async def test_error_and_firmware_sensors_show_what_the_wallbox_reports(hass):
         _state("UNRECOVERABLE_ERROR", error_code="855638018"),
     ]
     cs = _station(hass, fake)
-    cs._device_info = api.P40DeviceInfo(device_id="1", sw_version="2.5.1")
+    cs._device_info = _info(api_version="2.5.1")
     entities = []
     await sensor_platform.async_setup_entry(
         hass, SimpleNamespace(runtime_data=cs), lambda found, update=False: entities.extend(found)
@@ -1464,7 +1065,7 @@ async def test_device_firmware_follows_the_package_after_the_wallbox_was_away(ha
     fake = FakeApi()
     fake.states = [_state(), _state(), None, _state(), _state(), None] + [_state()] * 4
     cs = _station(hass, fake)
-    cs._device_info = api.P40DeviceInfo(device_id="1", sw_version="2.5.1")
+    cs._device_info = _info(api_version="2.5.1")
     registry = dr.async_get(hass)
     device = registry.async_get_or_create(
         config_entry_id=cs.coordinator.config_entry.entry_id,
@@ -1524,17 +1125,6 @@ def test_only_what_one_watches_while_charging_is_outside_diagnostics():
     }
 
 
-def test_lmgmt_value_reads_the_answer_of_the_wallbox():
-    answer = {"configs": [{"key": "min_default_current", "value": "8000"},
-                          {"key": "max_available_current", "value": "16000"}]}
-    assert station.lmgmt_value(answer, "max_available_current") == 16000
-    assert station.lmgmt_value({"configs": [{"key": "max_available_current", "value": 10000}]},
-                               "max_available_current") == 10000
-    for odd in (None, [], {}, {"configs": None}, {"data": 16000},
-                {"configs": [{"key": "max_available_current", "value": "n/a"}]}):
-        assert station.lmgmt_value(odd, "max_available_current") is None
-
-
 async def test_number_shows_the_limit_and_null_readings_do_not_fail_the_poll(hass):
     fake = FakeApi()
     lines = [{"socketPhase": "L2", "current": 5000, "voltage": 230},
@@ -1558,14 +1148,14 @@ async def test_lock_and_session_energy_follow_the_session(hass):
     fake.states = [active, _state(session_active=True, meter=_meter([])), _state(), active]
     fake.sessions = [_session("BLOCKED")]  # open, the car draws no power: still authorized
     cs = _station(hass, fake)
-    cs._device_info = api.P40DeviceInfo(device_id="1")
+    cs._device_info = _info()
     await cs.coordinator.async_refresh()
     assert (cs.get_value("Authreq"), cs.get_value("E pres")) == (0, 2.5)
     await cs.coordinator.async_refresh()
     assert cs.get_value("E pres") is None  # no meter reading: unknown, not back to 0
 
     fake.sessions = [_session("CLOSED", end_date=1_798_000_000_000, energy=13_527_600)]
-    fake.sessions[0].termination_reason = "UNPLUG_EV"
+    fake.sessions[0] = dataclasses.replace(fake.sessions[0], termination_reason="UNPLUG_EV")
     await cs.coordinator.async_refresh()
     assert (cs.get_value("Authreq"), cs.get_value("E pres")) == (1, 13.5276)  # not back to 0
     assert (cs.get_value("reason"), cs.get_value("Session ended by")) == (
@@ -1584,7 +1174,7 @@ async def test_the_end_of_a_session_that_was_never_listed_is_not_the_end_of_the_
     fake = FakeApi()
     fake.states = [_state(), _state(session_active=True), _state(), _state(), _state()]
     fake.sessions = [_session("CLOSED", end_date=5000, sid=1)]
-    fake.sessions[0].termination_reason = "POWER_LOSS"
+    fake.sessions[0] = dataclasses.replace(fake.sessions[0], termination_reason="POWER_LOSS")
     cs = _station(hass, fake)
 
     async def end():
@@ -1600,7 +1190,7 @@ async def test_the_end_of_a_session_that_was_never_listed_is_not_the_end_of_the_
     assert await end() == (None, None)
     cs._force_refresh = True
     fake.sessions = [_session("CLOSED", end_date=9000, sid=2), _session("CLOSED", end_date=5000, sid=1)]
-    fake.sessions[0].termination_reason = "UNPLUG_EV"
+    fake.sessions[0] = dataclasses.replace(fake.sessions[0], termination_reason="UNPLUG_EV")
     assert await end() == ("UNPLUG_EV", "Car unplugged")
     await cs.close()
 
@@ -1612,7 +1202,7 @@ async def test_failed_session_lookup_keeps_the_sessions_and_asks_again_soon(hass
     ]
     fake.sessions = [_session("PWM_CHARGING", sid=2),
                      _session("CLOSED", end_date=5000, sid=1, energy=13_000_000)]
-    fake.sessions[1].termination_reason = "POWER_LOSS"
+    fake.sessions[1] = dataclasses.replace(fake.sessions[1], termination_reason="POWER_LOSS")
     cs = _station(hass, fake)
     clock = SimpleNamespace(now=1000.0)
 
@@ -1635,7 +1225,7 @@ async def test_failed_session_lookup_keeps_the_sessions_and_asks_again_soon(hass
         await cs.coordinator.async_refresh()
         assert (fake.session_calls, end()) == (3, (None, None, None))
         fake.sessions = [_session("CLOSED", end_date=9000, sid=2, energy=3_000_000)]
-        fake.sessions[0].termination_reason = "UNPLUG_EV"
+        fake.sessions[0] = dataclasses.replace(fake.sessions[0], termination_reason="UNPLUG_EV")
         clock.now += station.SLOW_REFRESH
         await cs.coordinator.async_refresh()
         assert (fake.session_calls, cs.get_value("E pres")) == (4, 3.0)
@@ -1645,25 +1235,35 @@ async def test_failed_session_lookup_keeps_the_sessions_and_asks_again_soon(hass
 
 
 @pytest.mark.parametrize(
-    "command",
+    ("command", "sent"),
     [
-        lambda cs: cs.start("A2D80F8E"),
-        lambda cs: cs.stop(),
-        lambda cs: cs.unlock_socket(),
-        lambda cs: cs.set_current_max_permanent(10),
+        (lambda cs: cs.start("A2D80F8E"), ("start_charging", "1", "A2D80F8E")),
+        (lambda cs: cs.start(), ("start_charging", "1", None)),
+        (lambda cs: cs.stop(), ("stop_charging", "1")),
+        (lambda cs: cs.unlock_socket(), ("unlock", "1")),
+        (lambda cs: cs.set_in_service(False), ("set_availability", "1", False)),
+        (
+            lambda cs: cs.set_current_max_permanent(10),
+            ("set_load_management", {"max_available_current": 10000}),
+        ),
     ],
 )
-async def test_refused_command_raises_after_reading_the_wallbox_again(hass, command):
+async def test_refused_command_raises_after_reading_the_wallbox_again(hass, command, sent):
     fake = FakeApi()
     fake.states = [_state(), _state()]
     cs = _station(hass, fake)
     await command(cs)
-    assert len(fake.commands) == 1 and len(fake.states) == 1  # sent once, then re-read
+    assert fake.commands == [sent] and len(fake.states) == 1  # sent once, then re-read
 
+    # refused, or the wallbox could not be reached: an error the user is shown either way
     fake.commands_ok = False
-    with pytest.raises(HomeAssistantError):
+    with pytest.raises(HomeAssistantError, match="did not accept"):
         await command(cs)
     assert len(fake.commands) == 2 and not fake.states
+    fake.commands_ok, fake.states = api.KebaP40ConnectionError("no answer"), [_state()]
+    with pytest.raises(HomeAssistantError, match="did not accept"):
+        await command(cs)
+    assert len(fake.commands) == 3 and not fake.states
     await cs.close()
 
 
@@ -1672,7 +1272,7 @@ async def test_set_current_writes_milliamps_to_load_management(hass):
     fake.states = [_state()]
     cs = _station(hass, fake)
     await cs.set_current_max_permanent(10)
-    assert fake.commands == [([{"key": "max_available_current", "value": 10000}],)]
+    assert fake.commands == [("set_load_management", {"max_available_current": 10000})]
     await cs.close()
 
 
@@ -1711,10 +1311,10 @@ class SetupApi(FakeApi):
     seen = []  # every host and password a client was given
     certificate = FP  # the one this wallbox shows
 
-    def __init__(self, host=None, session=None, fingerprint=None):
+    def __init__(self, host=None, password=None, *, session=None, fingerprint=None):
         super().__init__()
         SetupApi.seen.append(host)
-        self.fingerprint = fingerprint
+        self.password, self.fingerprint = password, fingerprint
         self.states = [_state()] * 5
 
     p40 = True
@@ -1722,7 +1322,7 @@ class SetupApi(FakeApi):
 
     async def is_p40(self):
         if self.fingerprint != self.certificate:  # as aiohttp does: before anything is sent
-            raise api.P40CertificateError("another certificate")
+            raise api.KebaP40CertificateError("another certificate")
         return self.p40
 
     serial = "1"
@@ -1731,21 +1331,19 @@ class SetupApi(FakeApi):
     async def reported_serial(self):
         return self.serial if self.serial_without_login else None
 
-    async def login(self, username="admin", password=""):
+    async def login(self):
         SetupApi.logins += 1
-        SetupApi.seen.append(password)
+        SetupApi.seen.append(self.password)
         if self.auth_error:
-            raise api.P40AuthError("rejected")
-        return self.login_ok
+            raise api.KebaP40AuthError("rejected")
+        if not self.login_ok:
+            raise api.KebaP40Error("HTTP 503")
 
     async def get_device_info(self):
-        return api.P40DeviceInfo(
-            device_id=self.serial, model="KEBA P40", webconfigurl=BASE,
+        return _info(
+            serial_number=self.serial, model="KEBA P40", url=BASE,
             hw_version="07", mac_addresses=("00:60:b5:00:00:01",),
         )
-
-    async def get_wallbox(self, serial_number=None, prefer=None):
-        return {"serialNumber": self.serial}
 
     async def close(self):
         pass
@@ -1822,7 +1420,7 @@ OLD_P40_ENTITIES = {
 
 
 async def test_user_flow_creates_entry(no_setup, hass, enable_custom_integrations):
-    with patch(f"{PKG}.config_flow.P40ApiClient", SetupApi):
+    with patch(f"{PKG}.config_flow.KebaP40Client", SetupApi):
         result = await _start_flow(hass)
         assert (result["type"], result["step_id"]) == ("form", "user")
         result = await hass.config_entries.flow.async_configure(
@@ -1833,7 +1431,7 @@ async def test_user_flow_creates_entry(no_setup, hass, enable_custom_integration
 
 
 async def test_user_flow_reports_failed_login(hass, enable_custom_integrations):
-    with patch(f"{PKG}.config_flow.P40ApiClient", SetupApi):
+    with patch(f"{PKG}.config_flow.KebaP40Client", SetupApi):
         result = await _start_flow(hass)
         with patch.object(SetupApi, "login_ok", False):  # the wallbox answers 503, say
             result = await hass.config_entries.flow.async_configure(
@@ -1850,7 +1448,7 @@ async def test_user_flow_reports_failed_login(hass, enable_custom_integrations):
 async def test_user_flow_sends_no_password_to_a_host_that_is_no_p40(
     hass, enable_custom_integrations
 ):
-    with patch(f"{PKG}.config_flow.P40ApiClient", SetupApi), patch.object(
+    with patch(f"{PKG}.config_flow.KebaP40Client", SetupApi), patch.object(
         SetupApi, "p40", False
     ), patch.object(SetupApi, "logins", 0):
         result = await _start_flow(hass)
@@ -1866,7 +1464,7 @@ async def test_adding_a_wallbox_again_gives_it_the_new_address(
 ):
     entry = MockConfigEntry(domain=DOMAIN, unique_id="1", data={"host": "old", "password": "pw"})
     entry.add_to_hass(hass)
-    with patch(f"{PKG}.config_flow.P40ApiClient", SetupApi):
+    with patch(f"{PKG}.config_flow.KebaP40Client", SetupApi):
         result = await _start_flow(hass)
         result = await hass.config_entries.flow.async_configure(
             result["flow_id"], {"host": "wb", "password": "pw"}
@@ -1882,7 +1480,7 @@ async def test_adding_a_wallbox_again_brings_it_back_after_a_rejected_password(
     # stored with quotes around the serial number, as an earlier version could
     entry = MockConfigEntry(domain=DOMAIN, unique_id='"1"', data={"host": "wb", "password": "old"})
     entry.add_to_hass(hass)
-    with patch(f"{PKG}.P40ApiClient", SetupApi), patch(f"{PKG}.config_flow.P40ApiClient", SetupApi):
+    with patch(f"{PKG}.KebaP40Client", SetupApi), patch(f"{PKG}.config_flow.KebaP40Client", SetupApi):
         with patch.object(SetupApi, "auth_error", True):
             assert not await hass.config_entries.async_setup(entry.entry_id)
             await hass.async_block_till_done()
@@ -1926,7 +1524,7 @@ async def test_rejected_password_asks_for_the_new_one_and_sets_up_with_it(
 ):
     entry = MockConfigEntry(domain=DOMAIN, unique_id="1", data={"host": "wb", "password": "old"})
     entry.add_to_hass(hass)
-    with patch(f"{PKG}.P40ApiClient", SetupApi), patch(f"{PKG}.config_flow.P40ApiClient", SetupApi):
+    with patch(f"{PKG}.KebaP40Client", SetupApi), patch(f"{PKG}.config_flow.KebaP40Client", SetupApi):
         with patch.object(SetupApi, "auth_error", True):
             assert not await hass.config_entries.async_setup(entry.entry_id)
             await hass.async_block_till_done()
@@ -1951,7 +1549,7 @@ async def test_flow_does_not_offer_a_disabled_old_entry(
     no_setup, hass, enable_custom_integrations
 ):
     _old_entry(hass, disabled_by=ConfigEntryDisabler.USER)
-    with patch(f"{PKG}.config_flow.P40ApiClient", SetupApi):
+    with patch(f"{PKG}.config_flow.KebaP40Client", SetupApi):
         result = await _start_flow(hass)
         result = await hass.config_entries.flow.async_configure(
             result["flow_id"], {"host": "wb", "password": "pw"}
@@ -1963,7 +1561,7 @@ async def test_migrate_form_does_not_move_an_entry_disabled_meanwhile(
     no_setup, hass, enable_custom_integrations
 ):
     old = _old_entry(hass)
-    with patch(f"{PKG}.config_flow.P40ApiClient", SetupApi):
+    with patch(f"{PKG}.config_flow.KebaP40Client", SetupApi):
         result = await _start_flow(hass)
         result = await hass.config_entries.flow.async_configure(
             result["flow_id"], {"host": "wb", "password": "pw"}
@@ -1984,7 +1582,7 @@ async def test_flow_asks_before_moving_the_old_entry_and_reads_none_of_its_secre
     er.async_get(hass).async_get_or_create(  # not moved, so not counted
         "sensor", OLD_DOMAIN, "keba-1-RFID class", config_entry=old
     )
-    with patch(f"{PKG}.config_flow.P40ApiClient", SetupApi), patch.object(SetupApi, "seen", []):
+    with patch(f"{PKG}.config_flow.KebaP40Client", SetupApi), patch.object(SetupApi, "seen", []):
         result = await _start_flow(hass)
         assert (result["type"], result["step_id"]) == ("form", "user")  # typed, not taken over
         result = await hass.config_entries.flow.async_configure(
@@ -2004,7 +1602,7 @@ async def test_migrate_form_does_not_move_an_entry_that_took_the_named_ones_plac
     no_setup, hass, enable_custom_integrations
 ):
     old = _old_entry(hass)
-    with patch(f"{PKG}.config_flow.P40ApiClient", SetupApi):
+    with patch(f"{PKG}.config_flow.KebaP40Client", SetupApi):
         result = await _start_flow(hass)
         result = await hass.config_entries.flow.async_configure(
             result["flow_id"], {"host": "wb", "password": "pw"}
@@ -2044,7 +1642,7 @@ async def test_setup_takes_over_old_entry_and_keeps_entity_ids(
         data={"host": "wb", "password": "pw", "take_over": old.entry_id},
     )
     new.add_to_hass(hass)
-    with patch(f"{PKG}.P40ApiClient", SetupApi):
+    with patch(f"{PKG}.KebaP40Client", SetupApi):
         assert await hass.config_entries.async_setup(new.entry_id)
         await hass.async_block_till_done()
 
@@ -2094,7 +1692,7 @@ async def test_flow_keeps_the_serial_number_as_the_old_entry_wrote_it(
     no_setup, hass, enable_custom_integrations
 ):
     _old_entry(hass, unique_id='"1"')
-    with patch(f"{PKG}.config_flow.P40ApiClient", SetupApi):
+    with patch(f"{PKG}.config_flow.KebaP40Client", SetupApi):
         result = await _start_flow(hass)
         result = await hass.config_entries.flow.async_configure(
             result["flow_id"], {"host": "wb", "password": "pw"}
@@ -2108,7 +1706,7 @@ async def test_an_ignored_offer_is_no_second_entry_of_a_wallbox(hass, enable_cus
     MockConfigEntry(domain=DOMAIN, unique_id="1", source="ignore").add_to_hass(hass)
     quoted = MockConfigEntry(domain=DOMAIN, unique_id='"1"', data={"host": "wb"})
     quoted.add_to_hass(hass)
-    with patch(f"{PKG}.P40ApiClient", SetupApi):
+    with patch(f"{PKG}.KebaP40Client", SetupApi):
         assert await hass.config_entries.async_setup(quoted.entry_id)
         await hass.async_block_till_done()
         assert await hass.config_entries.async_unload(quoted.entry_id)
@@ -2119,7 +1717,7 @@ async def test_a_wallbox_stored_twice_is_polled_by_one_entry(hass, enable_custom
     quoted = MockConfigEntry(domain=DOMAIN, unique_id='"1"', data={"host": "wb"})
     plain.add_to_hass(hass)
     quoted.add_to_hass(hass)
-    with patch(f"{PKG}.P40ApiClient", SetupApi):
+    with patch(f"{PKG}.KebaP40Client", SetupApi):
         await hass.config_entries.async_setup(plain.entry_id)  # sets up both
         await hass.async_block_till_done()
         assert (plain.state, quoted.state) == (
@@ -2145,7 +1743,7 @@ async def test_setup_leaves_the_old_entry_alone_until_the_wallbox_is_confirmed(
         data={"host": "wb", "password": "pw", "take_over": old.entry_id},
     )
     new.add_to_hass(hass)
-    with patch(f"{PKG}.P40ApiClient", SetupApi), patch.object(SetupApi, "login_ok", login_ok):
+    with patch(f"{PKG}.KebaP40Client", SetupApi), patch.object(SetupApi, "login_ok", login_ok):
         assert not await hass.config_entries.async_setup(new.entry_id)
 
     assert old.state is ConfigEntryState.LOADED
@@ -2167,7 +1765,7 @@ async def test_setup_moves_only_the_old_entry_the_user_confirmed(
     new = MockConfigEntry(domain=DOMAIN, unique_id="1", data=data)
     new.add_to_hass(hass)
 
-    with patch(f"{PKG}.P40ApiClient", SetupApi):
+    with patch(f"{PKG}.KebaP40Client", SetupApi):
         assert await hass.config_entries.async_setup(new.entry_id)
         await hass.async_block_till_done()
 
@@ -2179,68 +1777,12 @@ async def test_setup_moves_only_the_old_entry_the_user_confirmed(
 
 # --- certificate pinning, discovery, diagnostics ---
 
-async def test_fingerprint_is_the_sha256_of_the_certificate_the_host_shows():
-    writer = MagicMock()
-    writer.get_extra_info.return_value.getpeercert.return_value = b"certificate"
-    with patch("asyncio.open_connection", AsyncMock(return_value=(None, writer))) as connect:
-        fingerprint = await api.certificate_fingerprint("wb")
-    assert fingerprint == hashlib.sha256(b"certificate").hexdigest()
-    assert connect.await_args.args == ("wb", 8443)
-    writer.get_extra_info.return_value.getpeercert.assert_called_once_with(binary_form=True)
-    writer.close.assert_called_once()
-
-
-async def test_every_request_of_a_pinned_client_checks_the_certificate(aioclient_mock):
-    session = aioclient_mock.create_session(asyncio.get_running_loop())
-    assert api.P40ApiClient("wb", session)._ssl is False  # none stored: any certificate
-    client = api.P40ApiClient("wb", session, FP)
-    assert client._ssl.fingerprint == bytes.fromhex(FP)
-    checks, send = [], session._request
-
-    async def spy(method, url, **kwargs):
-        # no redirect is followed: it could lead to plain HTTP, where no certificate is shown
-        checks.append(kwargs.get("ssl") if kwargs.get("allow_redirects") is False else "redirects")
-        return await send(method, url, **kwargs)
-
-    session._request = spy
-    aioclient_mock.get(BASE + "/version", text='"2.5.1"')
-    aioclient_mock.get(BASE + "/serialnumber", status=500)  # is_p40 goes by the version then
-    assert await api.P40ApiClient("wb", session, FP).is_p40()
-    assert len(checks) == 2 and checks[0].fingerprint == checks[1].fingerprint == bytes.fromhex(FP)
-    del checks[:]
-    aioclient_mock.clear_requests()
-    aioclient_mock.get(BASE + "/serialnumber", text="1234567")
-    aioclient_mock.get(BASE + "/version", text='"2.5.1"')
-    aioclient_mock.post(BASE + "/v2/jwt/login", json={"accessToken": "a", "refreshToken": "r"})
-    aioclient_mock.post(BASE + "/v2/jwt/refresh", json={"accessToken": "b"})
-    aioclient_mock.get(BASE + "/v2/wallboxes", json={"wallboxes": [{"serialNumber": "1234567"}]})
-    assert await client.is_p40()
-    assert await client.login(password="pw")
-    assert await client._refresh_access_token("a")
-    aioclient_mock.get(BASE + "/v2/configs/system/device_info", json={"configs": []})
-    aioclient_mock.get(BASE + "/v2/configs/network", json={"data": []})
-    assert await client.get_device_info()
-    # serial number, login, refresh, version, wallbox list, device information, network
-    assert len(checks) == 7 and all(check is client._ssl for check in checks)
-
-    # Another certificate: nothing is sent, and it is not an ordinary failed request
-    aioclient_mock.clear_requests()
-    changed = aiohttp.ServerFingerprintMismatch(b"a" * 32, b"b" * 32, "wb", 8443)
-    aioclient_mock.get(BASE + "/serialnumber", exc=changed)
-    aioclient_mock.get(BASE + "/v2/wallboxes/1", exc=changed)
-    with pytest.raises(api.P40CertificateError):
-        await api.P40ApiClient("wb", session, FP).is_p40()
-    with pytest.raises(api.P40AuthError):  # what polling and commands already turn into a question
-        await client.get_wallbox_state("1")
-    await session.close()
-
-
 async def test_setup_pins_an_entry_of_an_earlier_version_and_reads_no_certificate_after(
     hass, enable_custom_integrations, certificate
 ):
     entry = MockConfigEntry(domain=DOMAIN, unique_id="1", data={"host": "wb", "password": "pw"})
     entry.add_to_hass(hass)
-    with patch(f"{PKG}.P40ApiClient", SetupApi):
+    with patch(f"{PKG}.KebaP40Client", SetupApi):
         assert await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done()
         assert entry.data["fingerprint"] == FP
@@ -2261,8 +1803,8 @@ async def test_another_certificate_is_asked_about_before_anything_is_sent(
     entry.add_to_hass(hass)
     certificate.return_value = OTHER_FP
     with (
-        patch(f"{PKG}.P40ApiClient", SetupApi),
-        patch(f"{PKG}.config_flow.P40ApiClient", SetupApi),
+        patch(f"{PKG}.KebaP40Client", SetupApi),
+        patch(f"{PKG}.config_flow.KebaP40Client", SetupApi),
         patch.object(SetupApi, "certificate", OTHER_FP),
         patch.object(SetupApi, "logins", 0),
     ):
@@ -2288,7 +1830,7 @@ async def test_another_certificate_is_asked_about_before_anything_is_sent(
 async def test_flow_sends_the_password_only_to_the_certificate_it_stores(
     no_setup, hass, enable_custom_integrations, certificate
 ):
-    with patch(f"{PKG}.config_flow.P40ApiClient", SetupApi), patch.object(SetupApi, "logins", 0):
+    with patch(f"{PKG}.config_flow.KebaP40Client", SetupApi), patch.object(SetupApi, "logins", 0):
         result = await _start_flow(hass)
         # the address answers with one certificate when it is read and another one after
         with patch.object(SetupApi, "certificate", OTHER_FP):
@@ -2298,7 +1840,7 @@ async def test_flow_sends_the_password_only_to_the_certificate_it_stores(
             assert (result["type"], result["errors"], SetupApi.logins) == (
                 "form", {"base": "cannot_connect"}, 0  # not "the password was rejected"
             )
-        certificate.side_effect = OSError("refused")
+        certificate.side_effect = api.KebaP40ConnectionError("refused")
         result = await hass.config_entries.flow.async_configure(
             result["flow_id"], {"host": "wb", "password": "pw"}
         )
@@ -2327,7 +1869,7 @@ async def _discover(hass, **properties):
 async def test_an_announced_wallbox_is_offered_with_its_address_and_still_asks_for_the_password(
     no_setup, hass, enable_custom_integrations, certificate
 ):
-    with patch(f"{PKG}.config_flow.P40ApiClient", SetupApi), patch.object(SetupApi, "seen", []):
+    with patch(f"{PKG}.config_flow.KebaP40Client", SetupApi), patch.object(SetupApi, "seen", []):
         result = await _discover(hass, serialnumber="1")
         assert (result["type"], result["step_id"]) == ("form", "user")
         host = next(key for key in result["data_schema"].schema if key == "host")
@@ -2347,7 +1889,7 @@ async def test_an_announcement_changes_nothing_about_a_wallbox_that_is_set_up(
 ):
     entry = MockConfigEntry(domain=DOMAIN, unique_id='"1"', data=NEW_ENTRY)
     entry.add_to_hass(hass)
-    with patch(f"{PKG}.config_flow.P40ApiClient", SetupApi):
+    with patch(f"{PKG}.config_flow.KebaP40Client", SetupApi):
         result = await _discover(hass, serialnumber="1")
         assert (result["type"], result["reason"]) == ("abort", "already_configured")
         assert entry.data == NEW_ENTRY  # the address stays the one its owner entered
@@ -2387,7 +1929,7 @@ async def test_an_offer_that_waits_does_not_block_adding_the_wallbox_by_hand(
     no_setup, hass, enable_custom_integrations
 ):
     _old_entry(hass)
-    with patch(f"{PKG}.config_flow.P40ApiClient", SetupApi):
+    with patch(f"{PKG}.config_flow.KebaP40Client", SetupApi):
         await _discover(hass, serialnumber="1")
         result = await _start_flow(hass)
         result = await hass.config_entries.flow.async_configure(
@@ -2417,7 +1959,7 @@ async def test_adding_a_wallbox_again_does_not_replace_its_certificate_without_a
     entry.add_to_hass(hass)
     certificate.return_value = OTHER_FP
     with (
-        patch(f"{PKG}.config_flow.P40ApiClient", SetupApi),
+        patch(f"{PKG}.config_flow.KebaP40Client", SetupApi),
         patch.object(SetupApi, "certificate", OTHER_FP),
         patch.object(SetupApi, "serial_without_login", serial_without_login),
         patch.object(SetupApi, "logins", 0),
@@ -2442,9 +1984,9 @@ async def test_a_new_password_is_not_sent_to_another_certificate_without_asking(
 ):
     entry = MockConfigEntry(domain=DOMAIN, unique_id="1", data=NEW_ENTRY)
     entry.add_to_hass(hass)
-    certificate.side_effect = OSError("no answer")  # when the question for the password opens
+    certificate.side_effect = api.KebaP40ConnectionError("no answer")  # when the question for the password opens
     with (
-        patch(f"{PKG}.config_flow.P40ApiClient", SetupApi),
+        patch(f"{PKG}.config_flow.KebaP40Client", SetupApi),
         patch.object(SetupApi, "certificate", OTHER_FP),
         patch.object(SetupApi, "logins", 0),
     ):
@@ -2471,7 +2013,7 @@ async def test_diagnostics_show_the_readings_and_none_of_the_secrets(
         discovery_keys={"zeroconf": (DiscoveryKey(domain="zeroconf", key="serial-in-key", version=1),)},
     )
     entry.add_to_hass(hass)
-    with patch(f"{PKG}.P40ApiClient", SetupApi):
+    with patch(f"{PKG}.KebaP40Client", SetupApi):
         assert await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done()
         entry.runtime_data._state_cache["RFID tag"] = "0a1b2c3d"
@@ -2502,7 +2044,7 @@ async def test_a_certificate_is_accepted_for_the_wallbox_the_form_named_only(
     two.add_to_hass(hass)
     certificate.return_value = OTHER_FP
     with (
-        patch(f"{PKG}.config_flow.P40ApiClient", SetupApi),
+        patch(f"{PKG}.config_flow.KebaP40Client", SetupApi),
         patch.object(SetupApi, "certificate", OTHER_FP),
         patch.object(SetupApi, "serial", "2"),  # wallbox 2 answers at the address of wallbox 1
         patch.object(SetupApi, "logins", 0),
@@ -2528,14 +2070,14 @@ async def test_an_entry_stored_while_a_flow_logs_in_keeps_its_certificate(
     no_setup, hass, enable_custom_integrations, certificate
 ):
     class Racing(SetupApi):
-        async def login(self, username="admin", password=""):
+        async def login(self):
             if not hass.config_entries.async_entries(DOMAIN):  # another flow got there first
                 MockConfigEntry(domain=DOMAIN, unique_id="1", data=NEW_ENTRY).add_to_hass(hass)
-            return await super().login(username, password)
+            await super().login()
 
     certificate.return_value = OTHER_FP
     with (
-        patch(f"{PKG}.config_flow.P40ApiClient", Racing),
+        patch(f"{PKG}.config_flow.KebaP40Client", Racing),
         patch.object(SetupApi, "certificate", OTHER_FP),
     ):
         result = await _start_flow(hass)
@@ -2551,7 +2093,7 @@ async def test_two_forms_to_move_one_old_entry_make_one_entry(
     no_setup, hass, enable_custom_integrations
 ):
     _old_entry(hass, unique_id='"1"')
-    with patch(f"{PKG}.config_flow.P40ApiClient", SetupApi):
+    with patch(f"{PKG}.config_flow.KebaP40Client", SetupApi):
         forms = []
         for _ in range(2):
             result = await _start_flow(hass)
@@ -2565,13 +2107,3 @@ async def test_two_forms_to_move_one_old_entry_make_one_entry(
     assert (second["type"], second["reason"]) == ("abort", "already_configured")
     assert len(hass.config_entries.async_entries(DOMAIN)) == 1
 
-
-async def test_the_serial_number_is_asked_once_for_every_check_made_with_it(aioclient_mock):
-    client = api.P40ApiClient("wb", aioclient_mock.create_session(asyncio.get_running_loop()), FP)
-    aioclient_mock.get(BASE + "/serialnumber", text="1234567")
-    assert await client.is_p40()
-    aioclient_mock.clear_requests()
-    aioclient_mock.get(BASE + "/serialnumber", status=500)  # as a wallbox can, a moment later
-    assert await client.reported_serial() == "1234567"
-    assert _calls(aioclient_mock, "GET", "/serialnumber") == []
-    await client._session.close()

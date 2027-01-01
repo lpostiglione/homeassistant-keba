@@ -47,6 +47,8 @@ The RFID tag sensor is one of them. If you enable it, the ID of the card that st
 
 The integration polls every 15 seconds, backs off when the wallbox does not answer, and reuses its login. Polling a P40 harder than that is what makes its REST API answer HTTP 500 after a few days.
 
+The requests themselves are made by [keba-kecontact-p40](https://github.com/lpostiglione/keba-kecontact-p40), a Python library for the P40's REST API that Home Assistant installs with the integration.
+
 ## Tested hardware
 
 | Wallbox | Software package | REST API | Tried |
@@ -115,9 +117,11 @@ If you use it with a UDP model, switch to [dannerph/homeassistant-keba](https://
 ## Development
 
 ```sh
-pip install pytest-homeassistant
+pip install pytest-homeassistant $(jq -r '.requirements[]' custom_components/keba_kecontact_p40/manifest.json)
 pytest
 ```
+
+The second package is the library, in the version that `manifest.json` requires.
 
 Use a fresh environment, or run `pip uninstall pytest-homeassistant-custom-component` first: the two packages provide the same fixtures and do not work side by side.
 

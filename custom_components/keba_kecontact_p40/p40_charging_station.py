@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import math
 import logging
 import re
@@ -16,8 +17,17 @@ from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
+from keba_kecontact_p40 import (
+    DeviceInfo,
+    KebaP40AuthError,
+    KebaP40Client,
+    KebaP40Error,
+    Meter,
+    Session,
+    Wallbox,
+)
+
 from .const import DOMAIN, MIN_CURRENT
-from .p40_api import P40ApiClient, P40AuthError, P40DeviceInfo, P40MeterInfo, P40SessionInfo
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -137,18 +147,6 @@ def decode_error(raw: Any, state: str | None) -> tuple[str, dict[str, Any]]:
     }
 
 
-def lmgmt_value(config: Any, key: str) -> int | None:
-    """One load management value. The wallbox answers {"configs": [{"key": ..., "value": "16000"}]}."""
-    pairs = config.get("configs") if isinstance(config, dict) else None
-    for pair in pairs or []:
-        if pair.get("key") == key:
-            try:
-                return int(pair.get("value"))
-            except (TypeError, ValueError):
-                return None
-    return None
-
-
 def offered_version(offer: dict | None, installed: str | None) -> str | None:
     """The version an update check offers: the installed one when it offers none, None while
     no check has answered. The portal names the version in the file name only."""
@@ -168,12 +166,12 @@ def next_poll_delay(delay: float, ok: bool) -> float:
     return POLL_INTERVAL if ok else min(delay * 2, MAX_BACKOFF)
 
 
-def split_sessions(
-    sessions: list[P40SessionInfo],
-) -> tuple[P40SessionInfo | None, P40SessionInfo | None]:
+def split_sessions(sessions: list[Session]) -> tuple[Session | None, Session | None]:
     """Return (active session, most recent closed session) from a newest-first session list."""
     active = next((s for s in sessions if s.status in ACTIVE_SESSION_STATES), None)
-    closed = next((s for s in sessions if s.end_date is not None and s.status == "CLOSED"), None)
+    closed = next(
+        (s for s in sessions if s.end_date_ms is not None and s.status == "CLOSED"), None
+    )
     return active, closed
 
 
@@ -184,13 +182,13 @@ class P40ChargingStation:
         self,
         hass: HomeAssistant,
         config_entry: ConfigEntry,
-        api_client: P40ApiClient,
+        api_client: KebaP40Client,
         serial_number: str,
     ) -> None:
         """Initialize the P40 charging station."""
         self._api = api_client
         self._serial_number = serial_number
-        self._device_info: P40DeviceInfo | None = None
+        self._device_info: DeviceInfo | None = None
         self._state_cache: dict[str, Any] = {}
         self._listener_unsubs: dict = {}
         self._force_refresh = False
@@ -203,8 +201,8 @@ class P40ChargingStation:
             update_method=self._async_update_data,
             update_interval=timedelta(seconds=POLL_INTERVAL),
         )
-        self._current_session: P40SessionInfo | None = None
-        self._last_completed_session: P40SessionInfo | None = None
+        self._current_session: Session | None = None
+        self._last_completed_session: Session | None = None
         self._max_available_current: int | None = None  # in mA, from load management config
         self._nominal_voltage: int | None = None  # in V, from load management config
         self._last_state_key: tuple | None = None  # state when sessions were last fetched
@@ -230,11 +228,11 @@ class P40ChargingStation:
         self.check_updates = False
 
     @property
-    def device_info(self) -> P40DeviceInfo:
+    def device_info(self) -> DeviceInfo:
         """Return device information."""
         return self._device_info
 
-    async def initialize(self, device_info: P40DeviceInfo | None = None) -> None:
+    async def initialize(self, device_info: DeviceInfo | None = None) -> None:
         """Initialize the charging station."""
         self._device_info = device_info or await self._api.get_device_info()
         self._force_refresh = True
@@ -243,10 +241,11 @@ class P40ChargingStation:
 
     async def _async_update_data(self) -> dict[str, Any]:
         """Coordinator update: poll the wallbox, back off while it fails."""
-        ok, reason = False, "no valid answer from the wallbox"
+        ok, reason = False, ""
         try:
-            ok = await self._update_state()
-        except P40AuthError as err:
+            await self._update_state()
+            ok = True
+        except KebaP40AuthError as err:
             # Asks for the new password; the coordinator stops polling until it is entered.
             # No poll follows that could tell the entities, and after failed polls they are
             # not told of one more: an update shown in progress through a restart ends here.
@@ -273,23 +272,49 @@ class P40ChargingStation:
         self._force_refresh |= force
         await self.coordinator.async_refresh()
 
-    async def _update_state(self) -> bool:
-        """Update the state cache from the API. Returns False if the wallbox didn't answer."""
+    async def _update_state(self) -> None:
+        """Update the state cache from the API. Raises if the wallbox didn't answer."""
         async with self._update_lock:
-            return await self._update_state_locked()
+            await self._update_state_locked()
 
-    async def _update_state_locked(self) -> bool:
-        state = await self._api.get_wallbox_state(self._serial_number)
-        if not state:
+    async def _quiet(self, request) -> Any:
+        """What a request answers; None when it fails, which the caller goes on without.
+        A rejected password is not quiet: it has to be asked for."""
+        try:
+            return await request
+        except KebaP40AuthError:
+            raise
+        except KebaP40Error as err:
+            # The library's errors name the request and how it failed, never its answer
+            _LOGGER.debug("%s", err)
+            return None
+
+    async def _offer(self) -> dict:
+        """What KEBA's portal offers; {} when that is nothing newer."""
+        return await self._api.check_update(self._language) or {}
+
+    async def _wallbox(self) -> Wallbox:
+        """The wallbox's record. One that names no state is not an answer to go by: not
+        to show, and not to tell from it that no session is open."""
+        wallbox = await self._api.get_wallbox(self._serial_number)
+        if wallbox.raw_state is None:
+            raise KebaP40Error("The wallbox names no state")
+        return wallbox
+
+    async def _update_state_locked(self) -> None:
+        try:
+            state = await self._wallbox()
+        except KebaP40Error:
             self._last_state_key = None  # what it missed meanwhile: read the sessions again
             self._versions_due = 0.0
-            return False
+            raise
         if (now := time.monotonic()) >= self._versions_due:
             # it may be back from an update made in the KEBA app
-            package, rest_api = await self._api.package_version(), await self._api.api_version()
+            package = await self._quiet(self._api.package_version())
+            rest_api = await self._api.api_version()
             self._set_package(package)
             if rest_api and self._device_info:
-                self._device_info.sw_version = rest_api
+                self._device_info = dataclasses.replace(self._device_info, api_version=rest_api)
             # No answer: again in an hour, not with every poll (the wallbox logs each request)
             self._versions_due = math.inf if package and rest_api else now + UPDATE_RETRY
         # A forced refresh (after our own actions) also re-reads sessions and the load management
@@ -301,9 +326,9 @@ class P40ChargingStation:
         if slow_due:
             # mA. Unknown when the read fails (a limit set just before must not show the old
             # value), and then read again soon.
-            config = await self._api.get_load_management_config()  # one request for both
-            self._max_available_current = lmgmt_value(config, "max_available_current")
-            self._nominal_voltage = lmgmt_value(config, "nominal_voltage")
+            config = await self._quiet(self._api.get_load_management())  # one request for both
+            self._max_available_current = config and config.max_available_current_ma
+            self._nominal_voltage = config and config.nominal_voltage_v
             self._next_slow_refresh = now + (
                 SLOW_RETRY if self._max_available_current is None else SLOW_REFRESH
             )
@@ -314,9 +339,9 @@ class P40ChargingStation:
         if self.check_updates and now >= self._next_update_check:
             await self._check_update(now)
 
-        state_key = (state.state, state.session_active, state.vehicle_plugged)
+        state_key = (state.raw_state, state.session_active, state.vehicle_plugged)
         if slow_due or state_key != self._last_state_key:
-            sessions = await self._api.get_sessions(self._serial_number, limit=5)
+            sessions = await self._quiet(self._api.get_sessions(self._serial_number, limit=5))
             if sessions is None:
                 # The request failed: keep the sessions we know and ask again soon
                 self._next_slow_refresh = min(self._next_slow_refresh, now + SLOW_RETRY)
@@ -346,8 +371,8 @@ class P40ChargingStation:
         # This mapping ensures compatibility with existing entity code
         
         # Basic state
-        self._state_cache["State"] = self._map_state(state.state)
-        self._state_cache["State_details"] = self._map_state_details(state.state)
+        self._state_cache["State"] = self._map_state(state.raw_state)
+        self._state_cache["State_details"] = self._map_state_details(state.raw_state)
         self._state_cache["Plug"] = _flag(state.vehicle_plugged, on=7)
         
         # The limit the number entity sets: the installation's maximum available current (load
@@ -380,25 +405,25 @@ class P40ChargingStation:
         # Out of service is a state of its own; in an error or offline state it is not known
         self._state_cache["In service"] = (
             False
-            if state.state == "UNAVAILABLE"
+            if state.raw_state == "UNAVAILABLE"
             else True
-            if state.state in ("IDLE", "READY_FOR_CHARGING", "CHARGING", "SUSPENDED")
+            if state.raw_state in ("IDLE", "READY_FOR_CHARGING", "CHARGING", "SUSPENDED")
             else None
         )
 
         # Meter values. No meter in the answer reads like a meter of nulls: unknown, not stale.
-        meter = state.meter or P40MeterInfo(None, None, None, None, None, None, [])
+        meter = state.meter or Meter(None, None, None, None, None, None, ())
         # meterValue is total energy (like odometer), convert mWh to kWh
-        self._state_cache["E total"] = _scaled(meter.meter_value, 1000000)
+        self._state_cache["E total"] = _scaled(meter.energy_mwh, 1000000)
         # Convert mW to kW (sensor expects kW)
-        self._state_cache["P"] = _scaled(meter.total_active_power, 1000000)
+        self._state_cache["P"] = _scaled(meter.power_mw, 1000000)
         # Convert mA to A - currentOffered is what's being offered to the vehicle right now
-        self._state_cache["Curr offered"] = _scaled(meter.current_offered, 1000)
+        self._state_cache["Curr offered"] = _scaled(meter.current_offered_ma, 1000)
         # Power factor (cos phi * 1000, convert to decimal)
-        self._state_cache["PF"] = _scaled(meter.total_power_factor, 1000)
+        self._state_cache["PF"] = _scaled(meter.power_factor, 1000)
 
         # P40-specific: Temperature in hundredths of degree to degrees
-        self._state_cache["Temperature"] = _scaled(meter.temperature, 100)
+        self._state_cache["Temperature"] = _scaled(meter.temperature_centi_c, 100)
 
         # P40-specific: Phases supported
         self._state_cache["Phases Supported"] = meter.phases_supported
@@ -407,37 +432,37 @@ class P40ChargingStation:
         # position only when it names none. A phase that is not in the answer, or that the
         # answer does not tell apart (no name, the same name twice), reads unknown.
         lines = meter.lines[:3]
-        names = [line.get("socketPhase") for line in lines]
+        names = [line.phase for line in lines]
         if not any(names):
             names = ["L1", "L2", "L3"][: len(lines)]
         for n in "123":
             self._state_cache[f"I{n}"] = self._state_cache[f"U{n}"] = None
         for name, line in zip(names, lines):
             if name in ("L1", "L2", "L3") and names.count(name) == 1:
-                self._state_cache[f"I{name[1]}"] = _scaled(line.get("current"), 1000)  # mA to A
-                self._state_cache[f"U{name[1]}"] = line.get("voltage")
+                self._state_cache[f"I{name[1]}"] = _scaled(line.current_ma, 1000)  # mA to A
+                self._state_cache[f"U{name[1]}"] = line.voltage_v
 
         # Max current and percentage
         self._state_cache["Curr HW"] = self._state_cache["Max curr"] = _scaled(
-            state.max_current, 1000
+            state.max_current_ma, 1000
         )  # mA to A
         self._state_cache["Max curr %"] = (
-            self._max_available_current / state.max_current * 100
-            if state.max_current and self._max_available_current is not None
+            self._max_available_current / state.max_current_ma * 100
+            if state.max_current_ma and self._max_available_current is not None
             else None
         )
 
         # The switch contacts: inputs X1.1 and X1.2, output X2. The keys are older than these
         # names and stay, because the entities' unique IDs are made from them.
-        self._state_cache["Output"] = _flag(state.x11active)
-        self._state_cache["Input"] = _flag(state.x12active)
-        self._state_cache["X2 phaseSwitch"] = _flag(state.x2active)
+        self._state_cache["Output"] = _flag(state.x11_active)
+        self._state_cache["Input"] = _flag(state.x12_active)
+        self._state_cache["X2 phaseSwitch"] = _flag(state.x2_active)
 
         # The "permanently locked" setting of the socket, not whether a cable is locked now
         self._state_cache["Plug_locked"] = state.permanently_locked
 
         # Binary sensor states
-        self._state_cache["State_on"] = state.state == "CHARGING"
+        self._state_cache["State_on"] = state.raw_state == "CHARGING"
         self._state_cache["Plug_EV"] = state.vehicle_plugged
         self._state_cache["AuthON"] = state.authorization_enabled
 
@@ -448,14 +473,14 @@ class P40ChargingStation:
         self._state_cache["Session ID"] = self._current_session.id if self._current_session else None
         self._state_cache["RFID tag"] = self._current_session.token_id if self._current_session else None
         self._state_cache["E start"] = (
-            _scaled(self._current_session.starting_meter_value, 1000000)  # mWh to kWh
+            _scaled(self._current_session.starting_meter_value_mwh, 1000000)  # mWh to kWh
             if self._current_session
             else None
         )
         # Convert timestamps from milliseconds to datetime objects (truncate to seconds)
-        if self._current_session and self._current_session.start_date:
+        if self._current_session and self._current_session.start_date_ms:
             self._state_cache["started"] = datetime.fromtimestamp(
-                self._current_session.start_date // 1000, tz=timezone.utc
+                self._current_session.start_date_ms // 1000, tz=timezone.utc
             )
         else:
             self._state_cache["started"] = None
@@ -468,8 +493,8 @@ class P40ChargingStation:
         behind = self._end_unconfirmed and not state.session_active
         closed = None if behind else self._last_completed_session
         self._state_cache["ended"] = (
-            datetime.fromtimestamp(closed.end_date // 1000, tz=timezone.utc)
-            if closed and closed.end_date
+            datetime.fromtimestamp(closed.end_date_ms // 1000, tz=timezone.utc)
+            if closed and closed.end_date_ms
             else None
         )
         self._state_cache["reason"] = closed.termination_reason if closed else None
@@ -480,16 +505,16 @@ class P40ChargingStation:
         if self._current_session or state.session_active:
             # Unknown without a meter reading or while the session is not listed yet: neither
             # the session record (as old as its last lookup) nor the last session's energy fits
-            start = self._current_session and self._current_session.starting_meter_value
+            start = self._current_session and self._current_session.starting_meter_value_mwh
             self._state_cache["E pres"] = (
-                (meter.meter_value - start) / 1000000
-                if self._current_session and None not in (meter.meter_value, start)
+                (meter.energy_mwh - start) / 1000000
+                if self._current_session and None not in (meter.energy_mwh, start)
                 else None
             )
         elif self._last_completed_session:
             # Like the P30: the last session's energy stays until the next session starts
             self._state_cache["E pres"] = _scaled(
-                self._last_completed_session.energy_consumed, 1000000
+                self._last_completed_session.energy_consumed_mwh, 1000000
             )
         else:
             self._state_cache["E pres"] = None  # no session known (yet)
@@ -514,16 +539,16 @@ class P40ChargingStation:
 
         # P40-specific sensors
         # Raw state from API
-        self._state_cache["Raw State"] = state.state
+        self._state_cache["Raw State"] = state.raw_state
         self._state_cache["Error"], self._state_cache["Error details"] = decode_error(
-            state.error_code, state.state
+            state.error_code, state.raw_state
         )
         # The firmware of the wallbox's three boards; the software package is the device's
         # firmware version, and the Firmware update entity's
         self._state_cache["Metering firmware"] = state.firmware_version_metering
         self._state_cache["Safety firmware"] = state.firmware_version_safety
         self._state_cache["REST API version"] = (
-            self._device_info and self._device_info.sw_version
+            self._device_info and self._device_info.api_version
         ) or None
         # Phase used
         self._state_cache["Phase Used"] = state.phase_used
@@ -533,7 +558,6 @@ class P40ChargingStation:
         self._state_cache["Error Code"] = state.error_code
         # Firmware version (always set, even if None)
         self._state_cache["Firmware Version"] = state.firmware_version
-        return True
 
     def _map_state(self, p40_state: str) -> int | None:
         """Map P40 state to legacy state codes. None for a state that has none (an error
@@ -582,20 +606,30 @@ class P40ChargingStation:
 
     async def restart(self) -> None:
         """Reboot the wallbox. Note: when its REST API is already failing this is refused too."""
-        if not await self._send(self._api.reboot()):
+        if not await self._accepted(self._api.reboot()):
             raise HomeAssistantError("The wallbox did not accept the restart request")
 
-    async def _send(self, request) -> bool:
-        """Send a command. A rejected password asks for the new one, also with polling off."""
+    async def _send(self, request) -> Any:
+        """Send a request of the user's. A rejected password asks for the new one, also with
+        polling off."""
         try:
             return await request
-        except P40AuthError:
+        except KebaP40AuthError as err:
             self.coordinator.config_entry.async_start_reauth(self.coordinator.hass)
-            raise
+            raise HomeAssistantError(str(err)) from err
+
+    async def _accepted(self, request) -> bool:
+        """Send a command. Whether the wallbox took it: not when it refuses, fails or is away."""
+        try:
+            await self._send(request)
+        except KebaP40Error as err:
+            _LOGGER.debug("%s", err)
+            return False
+        return True
 
     async def _command(self, request, what: str) -> None:
         """Send a command, re-read the wallbox either way, raise if it was not accepted."""
-        accepted = await self._send(request)
+        accepted = await self._accepted(request)
         await self._refresh(force=True)
         if not accepted:
             raise HomeAssistantError(f"The wallbox did not accept the request to {what}")
@@ -614,7 +648,7 @@ class P40ChargingStation:
 
     async def unlock_socket(self) -> None:
         """Unlock the charging socket."""
-        await self._command(self._api.unlock_socket(self._serial_number), "unlock the socket")
+        await self._command(self._api.unlock(self._serial_number), "unlock the socket")
 
     async def request_data(self) -> None:
         """Request updated data from the charging station."""
@@ -626,9 +660,9 @@ class P40ChargingStation:
         """Set maximum available current permanently."""
         # Convert A to mA
         current_ma = int(current * 1000)
-        configs = [{"key": "max_available_current", "value": current_ma}]
         await self._command(
-            self._api.set_load_management_config(configs), f"set the current to {current:g} A"
+            self._api.set_load_management({"max_available_current": current_ma}),
+            f"set the current to {current:g} A",
         )
 
     async def set_power_max_permanent(self, power: float) -> None:
@@ -656,16 +690,16 @@ class P40ChargingStation:
 
         A check that fails keeps what the last one found and is tried again sooner.
         """
-        status = await self._api.update_status() or {}
+        status = await self._quiet(self._api.update_status()) or {}
         if not self._update_watch_until and status.get("updateProcessStatus") in UPDATING:
             # Started before Home Assistant restarted, or in the KEBA app: follow it too
             self._update_watch_until = now + UPDATE_WATCH
             self._update_status = status["updateProcessStatus"]
             self._update_percent = status.get("firmwareDownloadPercent")
-        version = await self._api.package_version()
+        version = await self._quiet(self._api.package_version())
         if not self.check_updates:  # disabled while we read: the portal is not asked
             return
-        offer = await self._api.check_update(self._language)
+        offer = await self._quiet(self._offer())
         self._set_package(version)
         if offer is not None:
             self._update_offer = offer
@@ -684,7 +718,7 @@ class P40ChargingStation:
         self._package_version = version
         self._versions_due = 0.0  # another package may bring another REST API: next poll
         registry = dr.async_get(self.coordinator.hass)
-        ours = (DOMAIN, self._device_info.device_id) if self._device_info else None
+        ours = (DOMAIN, self._device_info.serial_number) if self._device_info else None
         for device in dr.async_entries_for_config_entry(
             registry, self.coordinator.config_entry.entry_id
         ):
@@ -699,7 +733,7 @@ class P40ChargingStation:
 
     async def _watch_update(self, now: float) -> None:
         """Follow the update we requested until it ends; then read the version again."""
-        status = await self._api.update_status() or {}
+        status = await self._quiet(self._api.update_status()) or {}
         was_running = self._update_status in UPDATING
         answered = bool(status.get("updateProcessStatus"))
         if answered:
@@ -728,13 +762,13 @@ class P40ChargingStation:
                 raise HomeAssistantError("The wallbox is already installing an update")
             # Also asked of the wallbox: an update started before Home Assistant restarted,
             # or in the KEBA app, may be one we do not follow yet
-            status = await self._send(self._api.update_status())
+            status = await self._send(self._quiet(self._api.update_status()))
             if status is None:
                 raise HomeAssistantError("The wallbox did not say whether it is installing an update")
             if status.get("updateProcessStatus") in UPDATING:
                 raise HomeAssistantError("The wallbox is already installing an update")
             # Asked again now: the wallbox forgets its last check when it restarts
-            offer = await self._send(self._api.check_update(self._language))
+            offer = await self._send(self._quiet(self._offer()))
             if offer is not None:
                 self._update_offer = offer
             if not offer:
@@ -746,7 +780,7 @@ class P40ChargingStation:
                 )
             # Asked last, right before the request, and not taken from the last poll: only an
             # explicit "no session" will do
-            state = await self._send(self._api.get_wallbox_state(self._serial_number))
+            state = await self._send(self._quiet(self._wallbox()))
             # Only a plain "no" lets the update through: anything else the wallbox sends
             # in that field, or no answer, is not one
             if state is None or not isinstance(state.session_active, bool):
@@ -757,7 +791,7 @@ class P40ChargingStation:
                 raise HomeAssistantError(
                     "A charging session is open, and the update restarts the wallbox"
                 )
-            accepted = await self._send(self._api.request_update(offer))
+            accepted = await self._accepted(self._api.request_update(offer))
             if accepted:
                 self._update_watch_until = time.monotonic() + UPDATE_WATCH
             await self._refresh(force=True)
@@ -769,7 +803,7 @@ class P40ChargingStation:
     async def set_in_service(self, available: bool) -> None:
         """Put the wallbox in service, or out of it until it is put back."""
         await self._command(
-            self._api.change_availability(self._serial_number, available),
+            self._api.set_availability(self._serial_number, available),
             "put the wallbox in service" if available else "take the wallbox out of service",
         )
 

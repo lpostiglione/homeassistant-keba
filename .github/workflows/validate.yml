@@ -35,5 +35,6 @@ jobs:
         with:
           python-version: "3.14"
       # Home Assistant's own test package: the newest one tests against the newest Home Assistant
-      - run: pip install pytest-homeassistant
+      # ... and the client library in the version the manifest requires
+      - run: pip install pytest-homeassistant $(jq -r '.requirements[]' custom_components/keba_kecontact_p40/manifest.json)
       - run: pytest

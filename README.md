@@ -11,13 +11,21 @@ This is a community project and is not affiliated with KEBA.
 
 What this one does that the other (as of its version 0.2.8) does not:
 
+- It shows the firmware updates KEBA offers and can install them, as the KEBA app does.
 - It sets the installation's "maximum available current", up to the wallbox's own limit. The other one limits the current through a charging profile, up to 16 A and only with a single wallbox.
+- It takes the charging limit as a power in kW too, as the KEBA app does.
+- Its controls are on from the start. The other one's start, stop, availability and current limit controls are switched off until you enable them.
 - It can restart the wallbox and, on socket models, unlock the socket.
 - It can start charging with an RFID tag.
 - It polls every 15 seconds instead of every 5.
 - It takes over P40 setups from version 4 of this repository.
 
-What the other one has and this one leaves out: a pause button. It writes a 0 A charging profile, which KEBA's API description does not cover. Here, "Stop charging" ends the session and "Start charging" opens a new one.
+What the other one has and this one leaves out:
+
+- A pause button (experimental, switched off by default). It writes a 0 A charging profile, which KEBA's API description does not cover. Here, "Stop charging" ends the session and "Start charging" opens a new one.
+- An error sensor that names the fault (ground failure, high temperature, overcurrent and so on). This one shows the wallbox's raw error code.
+
+Both discover the wallbox on the network, check its certificate and offer a diagnostics download.
 
 ## What you get
 

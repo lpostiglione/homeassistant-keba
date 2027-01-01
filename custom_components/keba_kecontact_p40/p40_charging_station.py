@@ -443,13 +443,17 @@ class P40ChargingStation:
             )
         else:
             self._state_cache["started"] = None
-        if self._last_completed_session and self._last_completed_session.end_date:
-            self._state_cache["ended"] = datetime.fromtimestamp(
-                self._last_completed_session.end_date // 1000, tz=timezone.utc
-            )
-        else:
-            self._state_cache["ended"] = None
-        self._state_cache["reason"] = self._last_completed_session.termination_reason if self._last_completed_session else None
+        # How the last session ended. While the wallbox says no session is open but the one
+        # we know as open is not listed as closed yet (the list lags, or reading it failed),
+        # the last closed one is the session before: its end is not this one's. Unknown then.
+        behind = self._current_session is not None and state.session_active is False
+        closed = None if behind else self._last_completed_session
+        self._state_cache["ended"] = (
+            datetime.fromtimestamp(closed.end_date // 1000, tz=timezone.utc)
+            if closed and closed.end_date
+            else None
+        )
+        self._state_cache["reason"] = closed.termination_reason if closed else None
         self._state_cache["Session ended by"] = end_reason_text(self._state_cache["reason"])
 
         # Session energy in kWh. energyConsumed == live meter - session start meter (verified against

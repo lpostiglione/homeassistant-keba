@@ -1308,8 +1308,10 @@ def test_session_end_reason_reads_in_plain_words(reason, text):
 
 def test_only_what_one_watches_while_charging_is_outside_diagnostics():
     from custom_components.keba_kecontact_p40 import binary_sensor, sensor
+    from homeassistant.const import EntityCategory
 
-    def plain(descriptions):
+    def plain(descriptions):  # every other one is diagnostic: no third category
+        assert {d.entity_category for d in descriptions} == {None, EntityCategory.DIAGNOSTIC}
         return {d.key for d in descriptions if d.entity_category is None}
 
     assert plain(sensor.SENSOR_TYPES + sensor.P40_SENSOR_TYPES) == {
@@ -1379,23 +1381,38 @@ async def test_lock_and_session_energy_follow_the_session(hass):
 async def test_failed_session_lookup_keeps_the_sessions_and_asks_again_soon(hass):
     fake = FakeApi()
     fake.states = [_state(session_active=True, meter=_meter([], value=3_000_000))] + [
-        _state(meter=_meter([], value=3_000_000)) for _ in range(3)
+        _state(meter=_meter([], value=3_000_000)) for _ in range(4)
     ]
     fake.sessions = [_session("PWM_CHARGING", sid=2),
-                     _session("CLOSED", end_date=5, sid=1, energy=13_000_000)]
+                     _session("CLOSED", end_date=5000, sid=1, energy=13_000_000)]
+    fake.sessions[1].termination_reason = "POWER_LOSS"
     cs = _station(hass, fake)
     clock = SimpleNamespace(now=1000.0)
+
+    def end():
+        return cs.get_value("ended"), cs.get_value("reason"), cs.get_value("Session ended by")
+
     with patch.object(station, "time", SimpleNamespace(monotonic=lambda: clock.now)):
         await cs.coordinator.async_refresh()
+        before = datetime.fromtimestamp(5, tz=timezone.utc)
+        assert end() == (before, "POWER_LOSS", "Power loss")  # of the session before
         fake.sessions = None  # the session ends, and the lookup for it fails
         await cs.coordinator.async_refresh()
         assert cs.get_value("E pres") == 3.0  # not the 13 kWh of the session before
+        assert end() == (None, None, None)  # nor how that one ended
         await cs.coordinator.async_refresh()
         assert fake.session_calls == 2  # not on every poll
-        fake.sessions = [_session("CLOSED", end_date=9, sid=2, energy=3_000_000)]
+        # the list lags: it still has the ended session as open
+        fake.sessions = [_session("PWM_CHARGING", sid=2), _session("CLOSED", end_date=5000, sid=1)]
         clock.now += station.SLOW_RETRY
         await cs.coordinator.async_refresh()
-        assert (fake.session_calls, cs.get_value("E pres")) == (3, 3.0)
+        assert (fake.session_calls, end()) == (3, (None, None, None))
+        fake.sessions = [_session("CLOSED", end_date=9000, sid=2, energy=3_000_000)]
+        fake.sessions[0].termination_reason = "UNPLUG_EV"
+        clock.now += station.SLOW_REFRESH
+        await cs.coordinator.async_refresh()
+        assert (fake.session_calls, cs.get_value("E pres")) == (4, 3.0)
+        assert end() == (datetime.fromtimestamp(9, tz=timezone.utc), "UNPLUG_EV", "Car unplugged")
     await cs.close()
     await cs.close()
 

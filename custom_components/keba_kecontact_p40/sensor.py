@@ -237,9 +237,37 @@ P40_SENSOR_TYPES = [
         entity_category=EntityCategory.DIAGNOSTIC,
     ),
     SensorEntityDescription(
+        key="Error",
+        name="Error",
+        icon="mdi:alert-circle-outline",
+        entity_category=EntityCategory.DIAGNOSTIC,
+    ),
+    # The key is older than the name: it is the firmware of one board, not of the wallbox
+    SensorEntityDescription(
         key="Firmware Version",
-        name="Firmware Version",
+        name="Base I/O firmware",
         icon="mdi:chip",
+        entity_registry_enabled_default=False,
+        entity_category=EntityCategory.DIAGNOSTIC,
+    ),
+    SensorEntityDescription(
+        key="Metering firmware",
+        name="Metering firmware",
+        icon="mdi:chip",
+        entity_registry_enabled_default=False,
+        entity_category=EntityCategory.DIAGNOSTIC,
+    ),
+    SensorEntityDescription(
+        key="Safety firmware",
+        name="Safety firmware",
+        icon="mdi:chip",
+        entity_registry_enabled_default=False,
+        entity_category=EntityCategory.DIAGNOSTIC,
+    ),
+    SensorEntityDescription(
+        key="REST API version",
+        name="REST API version",
+        icon="mdi:api",
         entity_registry_enabled_default=False,
         entity_category=EntityCategory.DIAGNOSTIC,
     ),
@@ -285,6 +313,8 @@ class KebaSensor(KebaBaseEntity, SensorEntity):
             self.entity_description.key
         )
 
+        if self.entity_description.key == "Error":  # where it is, and KEBA's remedy
+            self._attributes = self._charging_station.get_value("Error details") or {}
         if self.entity_description.key == "Curr user":
             self._attributes["max_current_hardware"] = self._charging_station.get_value(
                 "Curr HW"

@@ -13,8 +13,10 @@ from typing import Any
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError
+from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
+from .const import DOMAIN
 from .p40_api import P40ApiClient, P40AuthError, P40DeviceInfo, P40MeterInfo, P40SessionInfo
 
 _LOGGER = logging.getLogger(__name__)
@@ -50,11 +52,60 @@ def _flag(value: bool | None, on: int = 1, off: int = 0) -> int | None:
     return None if value is None else on if value else off
 
 
-def lmgmt_text(config: Any, key: str) -> str | None:
-    """One config value as text, e.g. the package version. Same answer shape as below."""
-    pairs = config.get("configs") if isinstance(config, dict) else None
-    value = next((pair.get("value") for pair in pairs or [] if pair.get("key") == key), None)
-    return str(value) if value else None
+# The wallbox's error code, as KEBA documents it for Modbus register 1006 (Modbus TCP
+# Programmers Guide V1.04) and as the KEBA app reads it from the REST API: a decimal number
+# laid out as location | severity | 00 | specific code (hex digits 8 | 7 | 6-5 | 4-1).
+ERROR_LOCATIONS = {1: "base I/O", 2: "metering", 3: "safety"}
+ERROR_SEVERITIES = {  # with KEBA's remedy
+    1: ("normal", "Unplug the cable"),
+    2: ("system", "Restart the wallbox"),
+    3: ("critical", "Contact support"),
+}
+ERROR_NAMES = {  # by (location, specific code)
+    (1, 1): "Internal error",
+    (1, 2): "Overcurrent",
+    (1, 3): "Connector lock failure",
+    (1, 4): "High temperature",
+    (1, 5): "Power meter frozen",
+    (1, 6): "Session inconsistency",
+    (2, 1): "Internal error",
+    (2, 2): "Power meter failure",
+    (3, 1): "Internal error",
+    (3, 2): "Ground failure",
+    (3, 3): "Power switch failure",
+    (3, 4): "High temperature",
+    (3, 5): "EV communication error",
+}
+ERROR_STATES = ("RECOVER_FROM_ERROR", "UNRECOVERABLE_ERROR")
+
+
+def decode_error(raw: Any, state: str | None) -> tuple[str, dict[str, Any]]:
+    """Name the fault in the wallbox's error code, with where it is and what KEBA advises.
+
+    The wallbox sends no code while it is healthy. A code that does not fit the layout, or
+    that KEBA's table does not name, is an unknown error: no meaning is guessed.
+    """
+    try:
+        code = int(str(raw).strip(), 0) if raw not in (None, "") else 0
+    except ValueError:
+        return "Unknown error", {"code": str(raw)[:20]}
+    if code == 0:
+        return ("Unknown error" if state in ERROR_STATES else "No error"), {}
+    location, severity = code >> 28, code >> 24 & 0xF
+    if (
+        not 0 < code <= 0xFFFFFFFF
+        or location not in ERROR_LOCATIONS
+        or severity not in ERROR_SEVERITIES
+        or code >> 16 & 0xFF
+    ):
+        return "Unknown error", {"code": code}
+    return ERROR_NAMES.get((location, code & 0xFFFF), "Unknown error"), {
+        "code": code,
+        "hex": f"0x{code:08X}",
+        "location": ERROR_LOCATIONS[location],
+        "severity": ERROR_SEVERITIES[severity][0],
+        "remedy": ERROR_SEVERITIES[severity][1],
+    }
 
 
 def lmgmt_value(config: Any, key: str) -> int | None:
@@ -134,6 +185,7 @@ class P40ChargingStation:
         self._next_update_check = time.monotonic() + UPDATE_FIRST_CHECK
         self._language = hass.config.language if hass.config.language in ("fr", "de") else "en"
         self._package_version: str | None = None
+        self._reread_package = True  # at the start and after a failed poll: a restart
         self._update_offer: dict | None = None  # {} = the portal offers none, None = not known
         self._update_status: str | None = None  # of an update we requested, while we watch it
         self._update_percent: int | None = None
@@ -185,7 +237,11 @@ class P40ChargingStation:
         state = await self._api.get_wallbox_state(self._serial_number)
         if not state:
             self._last_state_key = None  # what it missed meanwhile: read the sessions again
+            self._reread_package = True
             return False
+        if self._reread_package:  # it may be back from an update made in the KEBA app
+            self._reread_package = False  # one request: no answer is not asked for again
+            self._set_package(await self._api.package_version())
         # A forced refresh (after our own actions) also re-reads sessions and the load management
         # config. It waits for a poll the wallbox answers, so a failed one cannot swallow it.
         force, self._force_refresh = self._force_refresh, False
@@ -399,6 +455,16 @@ class P40ChargingStation:
         # P40-specific sensors
         # Raw state from API
         self._state_cache["Raw State"] = state.state
+        self._state_cache["Error"], self._state_cache["Error details"] = decode_error(
+            state.error_code, state.state
+        )
+        # The firmware of the wallbox's three boards; the software package is the device's
+        # firmware version, and the Firmware update entity's
+        self._state_cache["Metering firmware"] = state.firmware_version_metering
+        self._state_cache["Safety firmware"] = state.firmware_version_safety
+        self._state_cache["REST API version"] = (
+            self._device_info and self._device_info.sw_version
+        ) or None
         # Phase used
         self._state_cache["Phase Used"] = state.phase_used
         # Model
@@ -525,15 +591,32 @@ class P40ChargingStation:
             self._update_watch_until = now + UPDATE_WATCH
             self._update_status = status["updateProcessStatus"]
             self._update_percent = status.get("firmwareDownloadPercent")
-        version = lmgmt_text(await self._api.package_version(), "application_version_package")
+        version = await self._api.package_version()
         if not self.check_updates:  # disabled while we read: the portal is not asked
             return
         offer = await self._api.check_update(self._language)
-        self._package_version = version or self._package_version
+        self._set_package(version)
         if offer is not None:
             self._update_offer = offer
         failed = version is None or offer is None
         self._next_update_check = now + (UPDATE_RETRY if failed else UPDATE_CHECK)
+
+    @property
+    def package_version(self) -> str | None:
+        """The installed software package: the firmware version of the device."""
+        return self._package_version
+
+    def _set_package(self, version: str | None) -> None:
+        """Keep a version that was read, and show a new one on the device as its firmware."""
+        if not version or version == self._package_version:
+            return
+        self._package_version = version
+        registry = dr.async_get(self.coordinator.hass)
+        device = self._device_info and registry.async_get_device(
+            identifiers={(DOMAIN, self._device_info.device_id)}
+        )
+        if device:
+            registry.async_update_device(device.id, sw_version=version)
 
     async def _watch_update(self, now: float) -> None:
         """Follow the update we requested until it ends; then read the version again."""
@@ -581,10 +664,13 @@ class P40ChargingStation:
             # Asked last, right before the request, and not taken from the last poll: only an
             # explicit "no session" will do
             state = await self._send(self._api.get_wallbox_state(self._serial_number))
-            if state is None or state.session_active is not False:
+            if state is None or state.session_active is None:
                 raise HomeAssistantError(
-                    "The update restarts the wallbox: it is not installed while a charging "
-                    "session is open or the wallbox does not say whether one is"
+                    "The wallbox did not say whether a charging session is open"
+                )
+            if state.session_active:
+                raise HomeAssistantError(
+                    "A charging session is open, and the update restarts the wallbox"
                 )
             accepted = await self._send(self._api.request_update(offer))
             if accepted:

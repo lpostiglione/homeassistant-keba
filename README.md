@@ -20,12 +20,9 @@ What this one does that the other (as of its version 0.2.8) does not:
 - It polls every 15 seconds instead of every 5.
 - It takes over P40 setups from version 4 of this repository.
 
-What the other one has and this one leaves out:
+What the other one has and this one leaves out: a pause button (experimental, switched off by default). It writes a 0 A charging profile, which KEBA's API description does not cover. Here, "Stop charging" ends the session and "Start charging" opens a new one.
 
-- A pause button (experimental, switched off by default). It writes a 0 A charging profile, which KEBA's API description does not cover. Here, "Stop charging" ends the session and "Start charging" opens a new one.
-- An error sensor that names the fault (ground failure, high temperature, overcurrent and so on). This one shows the wallbox's raw error code.
-
-Both discover the wallbox on the network, check its certificate and offer a diagnostics download.
+Both discover the wallbox on the network, check its certificate, name the fault in the wallbox's error code and offer a diagnostics download.
 
 ## What you get
 
@@ -38,6 +35,8 @@ Both discover the wallbox on the network, check its certificate and offer a diag
 - Buttons to refresh, to **restart the wallbox** and, on socket models, to unlock the socket
 - An update entity **Firmware**, as in the KEBA app. Once a day the wallbox asks KEBA's portal whether there is a newer software package, and Home Assistant shows the installed version, the offered one and KEBA's description. **Install** has the wallbox download, verify and install it; the wallbox restarts when it is done, so it is refused while a charging session is open. The wallbox needs its internet connection for both. Disable the entity and the integration never has the wallbox contact KEBA
 - Setups from before version 5.4 keep their lock: unlocking starts a session, locking stops it, as the two buttons do. New setups have it switched off, and version 6 removes it
+- A sensor **Error** that names the fault in the wallbox's error code (ground failure, high temperature, overcurrent and so on), with where it is, how severe it is and what KEBA advises. The names are KEBA's own, from its P40 Modbus guide, which lists the same codes; a code it does not list shows as "Unknown error". The raw code stays available as a disabled sensor
+- The firmware version on the device page is the wallbox's software package, the one the KEBA app shows and an update replaces. The firmware of its base I/O, metering and safety boards and the version of its REST API are diagnostic sensors, disabled by default
 - A diagnostics download on the integration's page, without the password, the RFID tags, the address, the serial number and the name you gave the wallbox
 
 Per-phase currents and voltages, session details and other diagnostic entities are disabled by default. Enable them on the device page.
@@ -48,9 +47,9 @@ The integration polls every 15 seconds, backs off when the wallbox does not answ
 
 ## Tested hardware
 
-| Wallbox | Firmware | REST API | Tried |
+| Wallbox | Software package | REST API | Tried |
 | --- | --- | --- | --- |
-| KC-P40-16EU0-C6S1AM00 (P40, 16 A, fixed cable) | 5.0.3 | 2.5.1 | All sensors, the lock without an RFID tag, writing the current limit, the update check, and the certificate check. The power limit was compared with the wallbox's own values (16 A on three phases of 230 V: 11.04 kW) |
+| KC-P40-16EU0-C6S1AM00 (P40, 16 A, fixed cable) | 1.5.4 | 2.5.1 | All sensors, the lock without an RFID tag, writing the current limit, the update check, and the certificate check. The power limit was compared with the wallbox's own values (16 A on three phases of 230 V: 11.04 kW) |
 
 Not tried on a wallbox yet: the "In service" switch, the start and stop buttons (they send what the lock sends), the restart button, installing an update (it sends what the KEBA app sends), the socket unlock button (needs a socket model), starting with an RFID tag, network discovery, a P40 Pro, and an installation with several wallboxes. They follow KEBA's API description. Please [open an issue](https://github.com/lpostiglione/homeassistant-keba/issues) with your model and firmware if one of them does or does not work for you.
 

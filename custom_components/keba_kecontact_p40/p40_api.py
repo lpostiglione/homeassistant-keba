@@ -19,6 +19,10 @@ _LOGGER = logging.getLogger(__name__)
 # API timeout in seconds. The wallbox's own CPM timeout is 60 s and the official app waits 120 s;
 # aborting early just makes the single-worker REST server do the work twice.
 API_TIMEOUT = 30
+UPDATE_REQUEST_KEYS = (
+    "location", "checkDate", "retries", "retryInterval", "description", "signingCertificate",
+    "signature",
+)
 
 
 class P40AuthError(HomeAssistantError):
@@ -260,7 +264,7 @@ class P40ApiClient:
 
     async def _request(
         self, method: str, path: str, json_data: dict | None = None, params: dict | None = None,
-        _retry_on_401: bool = True
+        _retry_on_401: bool = True, on_204: dict | None = None
     ) -> dict | None:
         """Make an authenticated request to the API.
 
@@ -296,13 +300,17 @@ class P40ApiClient:
                     if response.status in (200, 201, 202):
                         # Not logged: session answers carry the RFID tokens
                         return await response.json()
+                    elif response.status == 204:  # no content, e.g. "no update"
+                        return on_204
                     elif response.status == 401 and _retry_on_401:
                         # Token expired, try to refresh
                         # Normal: the access token lives 15 minutes.
                         _LOGGER.debug("Request to %s got 401, refreshing the token", path)
                         if await self._refresh_access_token(token):
                             # Retry the request with the new token (but don't retry again on 401)
-                            return await self._request(method, path, json_data, params, _retry_on_401=False)
+                            return await self._request(
+                                method, path, json_data, params, _retry_on_401=False, on_204=on_204
+                            )
                         else:
                             _LOGGER.debug("Token refresh failed, no answer for %s", path)
                             return None
@@ -514,6 +522,36 @@ class P40ApiClient:
         json_data = {"configs": configs}
         result = await self._request("PUT", "/v2/configs/lmgmt/", json_data)
         return self._accepted(result)
+
+    async def package_version(self) -> dict | None:
+        """The installed software package: {"configs": [{"key": ..., "value": "1.5.4"}]}."""
+        return await self._request("GET", "/v2/configs/system/application_version_package")
+
+    async def check_update(self, language: str = "en") -> dict | None:
+        """Have the wallbox ask KEBA's portal for an update, as the KEBA app does.
+
+        The update it offers (its "location" and how to verify it), {} when it offers none,
+        None when the check failed (the wallbox is offline, the portal does not answer).
+        """
+        result = await self._request(
+            "POST", "/v2/updates/portal/check", {"language": language}, on_204={}
+        )
+        if result == {} or (isinstance(result, dict) and result.get("location")):
+            return result
+        return None
+
+    async def request_update(self, offer: dict) -> bool:
+        """Have the wallbox download, verify and install the update its check offered.
+
+        What the KEBA app sends: the offer without its download and install dates, so the
+        wallbox starts at once. It reboots when it is done.
+        """
+        body = {key: offer[key] for key in UPDATE_REQUEST_KEYS if offer.get(key) is not None}
+        return self._accepted(await self._request("POST", "/v2/updates/request", body))
+
+    async def update_status(self) -> dict | None:
+        """How far a requested update is: {"updateProcessStatus": ..., "firmwareDownloadPercent": ...}."""
+        return await self._request("GET", "/v2/updates/request/status")
 
     def _parse_session(self, data: dict) -> P40SessionInfo:
         """Parse session data from API response."""

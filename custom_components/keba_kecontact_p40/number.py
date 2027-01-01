@@ -1,5 +1,7 @@
 """Number entities for keba."""
 
+import math
+
 from homeassistant.components.number import (
     NumberDeviceClass,
     NumberEntity,
@@ -10,10 +12,8 @@ from homeassistant.const import EntityCategory, UnitOfElectricCurrent, UnitOfPow
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
+from .const import MAX_CURRENT, MIN_CURRENT
 from .entity import KebaBaseEntity
-
-MIN_CURRENT = 6  # A, the technical minimum
-MAX_CURRENT = 32  # A, the highest P40 rating
 
 
 async def async_setup_entry(
@@ -66,8 +66,9 @@ class KebaNumber(KebaBaseEntity, NumberEntity):
 
 
 class KebaPowerLimit(KebaBaseEntity, NumberEntity):
-    """The same limit as a power in kW, as the KEBA app shows it. One step is one ampere."""
+    """The same limit as a power in kW to one decimal place, as the KEBA app shows it."""
 
+    _attr_native_step = 0.1
     _max_current = MAX_CURRENT  # A, until the wallbox reports its own
 
     async def async_update(self) -> None:
@@ -76,11 +77,13 @@ class KebaPowerLimit(KebaBaseEntity, NumberEntity):
         if value := get("Curr HW"):  # as the current number: a limit once known stays
             self._max_current = int(value)
         if per_ampere := get("kW per A"):
-            # Whole watts, not rounded further: the bounds must come back as 6 A and the
-            # wallbox's own limit, also at 228 V.
-            self._attr_native_step = per_ampere
-            self._attr_native_min_value = round(MIN_CURRENT * per_ampere, 3)
-            self._attr_native_max_value = round(self._max_current * per_ampere, 3)
+            # To a tenth like the value, and outwards: the exact powers of 6 A and of the
+            # wallbox's own limit (1.38 and 11.04 kW, the bounds up to 5.5.0) stay in range.
+            # Setting either bound sets 6 A or that limit, never more than the limit.
+            self._attr_native_min_value = math.floor(round(MIN_CURRENT * per_ampere * 10, 6)) / 10
+            self._attr_native_max_value = (
+                math.ceil(round(self._max_current * per_ampere * 10, 6)) / 10
+            )
         self._attr_native_value = get(self.entity_description.key)
 
     async def async_set_native_value(self, value: float) -> None:

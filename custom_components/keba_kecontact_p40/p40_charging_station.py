@@ -16,7 +16,7 @@ from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
-from .const import DOMAIN
+from .const import DOMAIN, MIN_CURRENT
 from .p40_api import P40ApiClient, P40AuthError, P40DeviceInfo, P40MeterInfo, P40SessionInfo
 
 _LOGGER = logging.getLogger(__name__)
@@ -317,7 +317,7 @@ class P40ChargingStation:
             phases * self._nominal_voltage / 1000 if phases and self._nominal_voltage else None
         )
         self._state_cache["Power limit"] = (
-            round(self._max_available_current / 1000 * per_ampere, 3)  # whole watts
+            round(self._max_available_current / 1000 * per_ampere, 1)  # as the app: 0.1 kW
             if per_ampere and self._max_available_current is not None
             else None
         )
@@ -580,13 +580,24 @@ class P40ChargingStation:
         )
 
     async def set_power_max_permanent(self, power: float) -> None:
-        """Set the same limit from a power in kW: the whole amperes that stay within it."""
+        """Set the same limit from a power in kW: the most whole amperes that stay within it.
+
+        The power is shown to 0.1 kW. Amperes stay within a power when their own power
+        does, or when what is shown for them does: the 11.0 shown for 16 A (11.04 kW)
+        comes back as 16 A, and 3.4 kW on one phase sets 14 A, not the 15 A (3.45 kW)
+        that would show as 3.5.
+        """
         per_ampere = self._state_cache.get("kW per A")
         if not per_ampere:
             raise HomeAssistantError("The wallbox has not reported its voltage and phases yet")
         # shortcut: whole amperes, like the current number; a fraction was never tried on a
-        # wallbox. 1e-6: 4.14 kW / 0.69 must not come out as 5.99 A.
-        await self.set_current_max_permanent(math.floor(power / per_ampere + 1e-6))
+        # wallbox. The most amperes that can show as this power, then one less if they don't.
+        amperes = math.floor((power + 0.05) / per_ampere + 1e-6)
+        exact = amperes * per_ampere
+        if min(exact, round(exact, 1)) > power + 1e-9:
+            amperes -= 1
+        # The range starts a little below what 6 A show (its bounds are tenths): that is 6 A
+        await self.set_current_max_permanent(max(amperes, MIN_CURRENT))
 
     async def _check_update(self, now: float) -> None:
         """Read the installed package and have the wallbox ask KEBA's portal what is newer.

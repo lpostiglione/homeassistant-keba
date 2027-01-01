@@ -628,21 +628,30 @@ async def test_unknown_hardware_limit_leaves_the_number_usable(hass):
     await numbers[0].async_update()
     assert (numbers[0].native_max_value, numbers[0].native_value) == (32, 16.0)
     await numbers[1].async_update()  # the same limit as a power: 3 phases of 230 V
-    assert (numbers[1].native_max_value, numbers[1].native_value) == (22.08, 11.04)
+    assert (numbers[1].native_max_value, numbers[1].native_value) == (22.1, 11.0)  # 22.08
     await cs.close()
 
 
 @pytest.mark.parametrize(
     ("phase_used", "voltage", "limit", "per_ampere", "power", "asked", "written"),
     [
-        ("L1_L2_L3", "230", "16000", 0.69, 11.04, 11.04, 16000),
-        ("L1_L2_L3", "230", "16000", 0.69, 11.04, 4.14, 6000),  # not 5.99 A
-        ("L1_L2_L3", "230", "16000", 0.69, 11.04, 11.0, 15000),  # the amperes that stay within
-        ("L2", "230", "10000", 0.23, 2.3, 3.68, 16000),  # a car on one phase
-        ("", "230", "16000", 0.69, 11.04, 6.9, 10000),  # before a car says: all the wallbox has
-        ("L1_L2_L3", "228", "16000", 0.684, 10.944, 4.104, 6000),  # the lowest it offers: 6 A
-        ("L1_L2_L3", "228", "16000", 0.684, 10.944, 10.944, 16000),  # the highest: 16 A
-        ("L1_L2_L3", None, "16000", None, None, 11.04, None),  # no voltage: no guess
+        # 16 A are 11.04 kW, shown as 11.0: what it shows comes back as 16 A, not 15
+        ("L1_L2_L3", "230", "16000", 0.69, 11.0, 11.0, 16000),
+        ("L1_L2_L3", "230", "16000", 0.69, 11.0, 4.1, 6000),  # 6 A are 4.14 kW: not 5 A
+        ("L1_L2_L3", "230", "16000", 0.69, 11.0, 10.9, 15000),  # the amperes that stay within
+        ("L1_L2_L3", "230", "16000", 0.69, 11.0, 4.8, 7000),  # 7 A are 4.83 kW
+        ("L1_L2_L3", "230", "16000", 0.69, 11.0, 4.7, 6000),
+        ("L2", "230", "10000", 0.23, 2.3, 3.7, 16000),  # a car on one phase: 3.68 kW
+        ("L2", "230", "10000", 0.23, 2.3, 3.4, 14000),  # not 15 A: 3.45 kW would show as 3.5
+        ("L2", "230", "10000", 0.23, 2.3, 2.76, 12000),  # exact powers, as up to 5.5.0 ...
+        ("L2", "230", "10000", 0.23, 2.3, 1.38, 6000),  # ... also the old lower bound
+        ("L2", "230", "10000", 0.23, 2.3, 1.3, 6000),  # the range's lower end: 6 A
+        ("L1_L2_L3", "230", "16000", 0.69, 11.0, 11.04, 16000),  # ... and the old upper one
+        ("L1_L2_L3", "230", "16000", 0.69, 11.0, 11.1, 16000),  # the upper end: no 17th ampere
+        ("", "230", "16000", 0.69, 11.0, 6.9, 10000),  # before a car says: all the wallbox has
+        ("L1_L2_L3", "228", "16000", 0.684, 10.9, 4.1, 6000),  # the lowest it offers: 6 A
+        ("L1_L2_L3", "228", "16000", 0.684, 10.9, 10.9, 16000),  # the highest: 16 A
+        ("L1_L2_L3", None, "16000", None, None, 11.0, None),  # no voltage: no guess
     ],
 )
 async def test_power_limit_is_the_current_limit_reckoned_as_the_app_does(
@@ -668,12 +677,40 @@ async def test_power_limit_is_the_current_limit_reckoned_as_the_app_does(
             await numbers[1].async_set_native_value(asked)
         assert fake.commands == []
     else:
-        # one step is one ampere; the range is 6 A to the wallbox's own 16 A
-        assert (numbers[1].native_step, numbers[1].native_min_value, numbers[1].native_max_value) == (
-            per_ampere, round(6 * per_ampere, 3), round(16 * per_ampere, 3)
-        )
+        # one decimal place; the range is 6 A to the wallbox's own 16 A, in tenths that
+        # keep the exact powers of both in range (Home Assistant refuses values outside)
+        low, high = numbers[1].native_min_value, numbers[1].native_max_value
+        assert numbers[1].native_step == 0.1
+        assert (low, high) == (round(low, 1), round(high, 1))
+        assert 6 * per_ampere - 0.1 < low <= 6 * per_ampere + 1e-9
+        assert 16 * per_ampere - 1e-9 <= high < 16 * per_ampere + 0.1
+        assert low <= asked <= high
         await numbers[1].async_set_native_value(asked)
         assert fake.commands == [([{"key": "max_available_current", "value": written}],)]
+    await cs.close()
+
+
+async def test_every_power_the_number_shows_sets_the_amperes_it_stands_for(hass):
+    cs = _station(hass, FakeApi())
+    cs.set_current_max_permanent = AsyncMock()
+    async def amperes_for(power):
+        cs.set_current_max_permanent.reset_mock()
+        await cs.set_power_max_permanent(power)
+        cs.set_current_max_permanent.assert_awaited_once()  # each request is a write
+        return cs.set_current_max_permanent.call_args.args[0]
+
+    for per_ampere in (0.23, 0.46, 0.69, 0.684, 0.72):  # one to three phases, 228 to 240 V
+        cs._state_cache["kW per A"] = per_ampere
+        for amperes in range(6, 33):
+            exact = round(amperes * per_ampere, 3)  # what the number showed up to 5.5.0
+            assert await amperes_for(round(exact, 1)) == amperes, per_ampere
+            assert await amperes_for(exact) == amperes, per_ampere
+            # the tenth above the wallbox's own limit, the range's upper end: not one more
+            assert await amperes_for(station.math.ceil(exact * 10) / 10) == amperes
+        # any tenth: what is then shown is never more than what was entered
+        for tenths in range(int(6 * per_ampere * 10) + 1, int(32 * per_ampere * 10)):
+            shown = round(await amperes_for(tenths / 10) * per_ampere, 1)
+            assert shown <= tenths / 10 or shown == round(6 * per_ampere, 1), (per_ampere, tenths)
     await cs.close()
 
 
@@ -695,9 +732,9 @@ async def test_power_limit_guesses_neither_the_phases_nor_a_higher_ceiling(hass)
         await cs.coordinator.async_refresh()
         await power.async_update()
         seen.append((power.native_max_value, power.native_value))
-    assert seen == [(11.04, 11.04), (11.04, 11.04), (11.04, None)]  # never 22.08 (32 A)
+    assert seen == [(11.1, 11.0), (11.1, 11.0), (11.1, None)]  # never 22.1 (32 A)
     with pytest.raises(HomeAssistantError):
-        await power.async_set_native_value(11.04)
+        await power.async_set_native_value(11.0)
     assert fake.commands == []
     await cs.close()
 
@@ -731,11 +768,11 @@ async def test_the_two_limits_show_the_same_setting_after_either_is_changed(hass
         return current.native_value, power.native_value
 
     await cs.coordinator.async_refresh()
-    assert await shown() == (16.0, 11.04)
+    assert await shown() == (16.0, 11.0)
     await power.async_set_native_value(6.9)
     assert await shown() == (10.0, 6.9)
     await current.async_set_native_value(8)
-    assert await shown() == (8.0, 5.52)
+    assert await shown() == (8.0, 5.5)
     await cs.close()
 
 

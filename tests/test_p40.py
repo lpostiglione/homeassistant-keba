@@ -341,6 +341,27 @@ class FakeApi:
         self.voltage = "230"
         self.commands_ok = True
         self.commands = []
+        self.package = "1.5.4"
+        self.offer = {}  # what the portal offers; {} = nothing newer, None = the check failed
+        self.update_states = []  # popped per status read of a requested update
+        self.status_reads = 0
+
+    async def package_version(self):
+        return self.package and {
+            "configs": [{"key": "application_version_package", "value": self.package}]
+        }
+
+    async def check_update(self, language="en"):
+        self.commands.append(("check", language))
+        await asyncio.sleep(0)  # the portal takes its time: other calls run meanwhile
+        return self.offer
+
+    async def request_update(self, offer):
+        return await self._command("install", offer)
+
+    async def update_status(self):
+        self.status_reads += 1
+        return self.update_states.pop(0) if self.update_states else {"updateProcessStatus": "INSTALLED"}
 
     async def get_wallbox_state(self, serial):
         state = self.states.pop(0)
@@ -812,6 +833,293 @@ async def test_the_lock_and_the_current_limit_stay_for_setups_that_have_them_and
                             ("switch", "In service"), ("number", "Power limit")):
             entity_id = ent_reg.async_get_entity_id(domain, DOMAIN, f"{DOMAIN}-{serial}-{key}")
             assert ent_reg.async_get(entity_id).disabled_by is None  # and switched on
+
+
+OFFER = {
+    "location": "https://example.invalid/firmware-updates/KC-P40-SW-V1.6.0_785c5108.raucb",
+    "retrieveDate": 1798780880488, "installDate": 1798780880488, "checkDate": 1798780871799,
+    "retries": 10, "retryInterval": 30, "signingCertificate": "CERT", "signature": "SIG",
+    "description": "Various improvements and bug fixes.",
+}
+
+
+@pytest.mark.parametrize(
+    ("status", "answer", "expected"),
+    [
+        (200, OFFER, OFFER),
+        (204, None, {}),  # nothing newer
+        (200, {"acceptStatus": "FAILED", "msg": "Not initialized!"}, None),  # no offer: failed
+        (200, {}, None),  # only 204 says "nothing newer"
+        (503, {"acceptStatus": "FAILED"}, None),
+    ],
+)
+async def test_update_check_tells_no_update_from_a_check_that_failed(
+    aioclient_mock, status, answer, expected
+):
+    client = _client(aioclient_mock)
+    path = "/v2/updates/portal/check"
+    aioclient_mock.post(BASE + path, status=status, json=answer)
+    assert await client.check_update("de") == expected
+    assert _calls(aioclient_mock, "POST", path)[0][2] == {"language": "de"}
+    await client._session.close()
+
+
+async def test_update_request_sends_the_offer_as_the_app_does(aioclient_mock):
+    client = _client(aioclient_mock)
+    aioclient_mock.post(BASE + "/v2/updates/request", json={"acceptStatus": "ACCEPTED"})
+    assert await client.request_update(OFFER | {"version": None}) is True
+    (call,) = _calls(aioclient_mock, "POST", "/v2/updates/request")
+    # without the dates: the wallbox starts at once
+    assert call[2] == {k: v for k, v in OFFER.items() if k not in ("retrieveDate", "installDate")}
+    aioclient_mock.clear_requests()
+    aioclient_mock.post(BASE + "/v2/updates/request", json={"acceptStatus": "REJECTED"})
+    assert await client.request_update(OFFER) is False
+    await client._session.close()
+
+
+@pytest.mark.parametrize(
+    ("offer", "expected"),
+    [
+        (None, None),  # no check has answered
+        ({}, "1.5.4"),  # nothing newer: the installed one
+        (OFFER, "1.6.0"),
+        (OFFER | {"version": "1.7.0.beta.2"}, "1.7.0.beta.2"),
+        ({"location": "https://example.invalid/new.raucb"}, "new.raucb"),  # still "newer"
+    ],
+)
+def test_offered_version_comes_from_the_file_name_of_the_offer(offer, expected):
+    assert station.offered_version(offer, "1.5.4") == expected
+
+
+async def _firmware(hass, fake):
+    from custom_components.keba_kecontact_p40 import update as update_platform
+
+    cs = _station(hass, fake)
+    cs._device_info = api.P40DeviceInfo(device_id="1")
+    entities = []
+    await update_platform.async_setup_entry(
+        hass, SimpleNamespace(runtime_data=cs), lambda found, update=False: entities.extend(found)
+    )
+    cs.check_updates = True  # as the enabled entity sets it
+    return cs, entities[0]
+
+
+async def test_the_portal_is_only_asked_while_the_firmware_entity_is_enabled(hass):
+    fake = FakeApi()
+    fake.states = [_state()] * 3
+    cs, firmware = await _firmware(hass, fake)
+    cs.check_updates = False
+    await firmware.async_added_to_hass()
+    assert cs.check_updates is True
+    await firmware.async_will_remove_from_hass()  # disabled or removed
+    assert cs.check_updates is False
+    cs._next_update_check = 0.0
+    await cs.coordinator.async_refresh()
+    assert fake.commands == []
+    cs.check_updates = True
+    read_version = fake.package_version
+
+    async def disabled_meanwhile():  # in the entity's settings, while the check is under way
+        cs.check_updates = False
+        return await read_version()
+
+    fake.package_version = disabled_meanwhile
+    await cs.coordinator.async_refresh()
+    assert fake.commands == []
+    fake.package_version, cs.check_updates = read_version, True
+    await cs.coordinator.async_refresh()
+    assert fake.commands == [("check", "en")]
+    await cs.close()
+
+
+async def test_an_update_under_way_is_followed_and_not_requested_a_second_time(hass):
+    # started before Home Assistant restarted, or in the KEBA app
+    fake = FakeApi()
+    fake.states = [_state()] * 4
+    fake.offer = OFFER
+    fake.update_states = [{"updateProcessStatus": "DOWNLOADING", "firmwareDownloadPercent": 10}] * 2
+    cs, firmware = await _firmware(hass, fake)
+    with pytest.raises(HomeAssistantError, match="already installing"):
+        await firmware.async_install(None, False)
+    assert fake.commands == []
+    cs._next_update_check = 0.0
+    await cs.coordinator.async_refresh()
+    await firmware.async_update()
+    assert (firmware.in_progress, firmware.update_percentage) == (True, 10)
+    assert cs._update_watch_until
+    cs._update_watch_until = 0.0
+    fake.update_states = [None]  # it does not say
+    with pytest.raises(HomeAssistantError, match="did not say"):
+        await firmware.async_install(None, False)
+    assert fake.commands == [("check", "en")]  # the daily one: nothing was requested
+    await cs.close()
+
+
+async def test_two_installs_at_once_request_one_update(hass):
+    fake = FakeApi()
+    fake.states = [_state()] * 4
+    fake.offer = OFFER
+    cs, firmware = await _firmware(hass, fake)
+    results = await asyncio.gather(
+        firmware.async_install(None, False), firmware.async_install(None, False),
+        return_exceptions=True,
+    )
+    assert [type(r) for r in results] == [type(None), HomeAssistantError]
+    assert [c[0] for c in fake.commands] == ["check", "install"]
+    await cs.close()
+
+
+async def test_a_status_read_that_fails_does_not_end_the_watch(hass):
+    fake = FakeApi()
+    fake.states = [_state()] * 4
+    fake.offer = OFFER
+    fake.update_states = [
+        {"updateProcessStatus": "INSTALLED"},  # before the request
+        {"updateProcessStatus": "INSTALLED"},  # right after it: still the update before
+        None,
+        {"updateProcessStatus": "DOWNLOADING", "firmwareDownloadPercent": 5},
+    ]
+    cs, firmware = await _firmware(hass, fake)
+    await firmware.async_install(None, False)
+    cs._update_watch_until -= station.UPDATE_GRACE  # a minute later
+    await cs.coordinator.async_refresh()  # the read fails: the kept status ends nothing
+    assert cs._update_watch_until
+    await cs.coordinator.async_refresh()
+    await firmware.async_update()
+    assert firmware.in_progress is True
+    await cs.close()
+
+
+async def test_update_is_checked_once_a_day_and_a_failed_check_keeps_the_last_answer(hass):
+    fake = FakeApi()
+    fake.states = [_state()] * 6
+    fake.offer = OFFER | {"description": "x" * 300}
+    cs, firmware = await _firmware(hass, fake)
+
+    async def shown():
+        await cs.coordinator.async_refresh()
+        await firmware.async_update()
+        return firmware.installed_version, firmware.latest_version, firmware.state
+
+    assert await shown() == (None, None, None)  # not in the poll that sets up
+    assert fake.commands == []
+    cs._next_update_check = 0.0
+    assert await shown() == ("1.5.4", "1.6.0", "on")
+    assert len(firmware.release_summary) == 255
+    assert fake.commands == [("check", "en")]
+    assert await shown() == ("1.5.4", "1.6.0", "on") and len(fake.commands) == 1  # not per poll
+    assert cs._next_update_check - station.time.monotonic() > station.UPDATE_CHECK - 60
+    fake.offer = fake.package = None  # the wallbox is offline
+    cs._next_update_check = 0.0
+    assert await shown() == ("1.5.4", "1.6.0", "on")
+    # sooner than in a day, and not with every poll
+    retry_in = cs._next_update_check - station.time.monotonic()
+    assert station.UPDATE_RETRY - 60 < retry_in <= station.UPDATE_RETRY
+    assert await shown() == ("1.5.4", "1.6.0", "on") and len(fake.commands) == 2
+    fake.offer, fake.package = {}, "1.6.0"
+    cs._next_update_check = 0.0
+    assert await shown() == ("1.6.0", "1.6.0", "off")
+    await cs.close()
+
+
+async def test_install_requests_the_fresh_offer_and_follows_it_until_the_wallbox_is_done(hass):
+    fake = FakeApi()
+    fake.states = [_state()] * 8
+    fake.offer = OFFER
+    # before and right after the request it still reports the update before
+    fake.update_states = [
+        {"updateProcessStatus": "INSTALLED"},
+        {"updateProcessStatus": "INSTALLED"},
+        {"updateProcessStatus": "DOWNLOADING", "firmwareDownloadPercent": 40},
+        None,  # a status read that fails
+        {"updateProcessStatus": "INSTALLING", "firmwareDownloadPercent": 100},
+        {"updateProcessStatus": "INSTALLED"},
+    ]
+    cs, firmware = await _firmware(hass, fake)
+
+    async def shown(refresh=True):
+        if refresh:
+            await cs.coordinator.async_refresh()
+        await firmware.async_update()
+        return firmware.in_progress, firmware.update_percentage
+
+    await firmware.async_install(None, False)
+    assert fake.commands == [("check", "en"), ("install", OFFER)]
+    assert await shown(refresh=False) == (False, None)
+    with pytest.raises(HomeAssistantError, match="already installing"):
+        await firmware.async_install(None, False)  # not requested twice
+    assert len(fake.commands) == 2
+    assert await shown() == (True, 40)
+    assert await shown() == (True, 40)
+    assert await shown() == (True, None)  # installing: no download percentage
+    fake.package, fake.offer = "1.6.0", {}
+    assert await shown() == (False, None)
+    assert (firmware.installed_version, firmware.state) == ("1.6.0", "off")  # read in that poll
+    assert cs._update_watch_until == 0.0 and fake.update_states == []
+    reads = fake.status_reads
+    await shown()
+    assert fake.status_reads == reads  # the watch is over: no more status reads
+    await cs.close()
+
+
+@pytest.mark.parametrize(
+    ("status", "version", "warned"),
+    [("INSTALLED", "1.6.0", False), ("DOWNLOAD_FAILED", "1.5.4", True)],
+)
+async def test_an_update_whose_progress_was_never_seen_is_still_found_ended(
+    hass, caplog, status, version, warned
+):
+    fake = FakeApi()
+    fake.states = [_state()] * 5
+    fake.offer = OFFER
+    fake.update_states = [{"updateProcessStatus": status}] * 4
+    cs, firmware = await _firmware(hass, fake)
+    await firmware.async_install(None, False)
+    await cs.coordinator.async_refresh()
+    assert cs._update_watch_until and fake.package == "1.5.4"  # may be the update before
+    fake.package = version
+    cs._update_watch_until -= station.UPDATE_GRACE  # a minute later: this is ours
+    await cs.coordinator.async_refresh()
+    await firmware.async_update()
+    assert cs._update_watch_until == 0.0 and firmware.installed_version == version
+    assert ("ended as DOWNLOAD_FAILED" in caplog.text) is warned
+    await cs.close()
+
+
+async def test_install_is_refused_in_a_session_without_an_offer_and_by_the_wallbox(hass):
+    fake = FakeApi()
+    # the poll saw no session; what counts is what the wallbox says right before the request,
+    # after the portal has answered: a session that started since, no word on it, no answer
+    fake.states = [
+        _state(), _state("CHARGING", session_active=True), _state(session_active=None), None,
+    ] + [_state()] * 8
+    fake.offer = OFFER
+    cs, firmware = await _firmware(hass, fake)
+    cs._next_update_check = 0.0
+    await cs.coordinator.async_refresh()
+    fake.commands.clear()
+    for _ in range(3):
+        with pytest.raises(HomeAssistantError, match="session"):
+            await firmware.async_install(None, False)
+    assert [c[0] for c in fake.commands] == ["check"] * 3  # no update was requested
+    fake.commands.clear()
+    fake.offer = None
+    with pytest.raises(HomeAssistantError, match="could not ask"):
+        await firmware.async_install(None, False)
+    await firmware.async_update()
+    assert firmware.state == "on"  # a check that failed withdraws nothing
+    fake.offer = {}
+    with pytest.raises(HomeAssistantError, match="offers no update"):
+        await firmware.async_install(None, False)
+    await firmware.async_update()
+    assert (firmware.state, firmware.release_summary) == ("off", None)  # withdrawn: not shown
+    assert [c[0] for c in fake.commands] == ["check", "check"]
+    fake.offer, fake.commands_ok = OFFER, False
+    with pytest.raises(HomeAssistantError, match="did not accept"):
+        await firmware.async_install(None, False)
+    assert [c[0] for c in fake.commands] == ["check", "check", "check", "install"]
+    assert cs._update_watch_until == 0.0  # nothing to follow
+    await cs.close()
 
 
 def test_lmgmt_value_reads_the_answer_of_the_wallbox():
@@ -1310,9 +1618,9 @@ async def test_setup_takes_over_old_entry_and_keeps_entity_ids(
     created = {
         (e.domain, e.unique_id) for e in er.async_entries_for_config_entry(ent_reg, new.entry_id)
     }
-    added_since = {  # what version 5.4 has on top
+    added_since = {  # what versions 5.4 and 5.5 have on top
         ("button", "start_charging"), ("button", "stop_charging"),
-        ("switch", "In service"), ("number", "Power limit"),
+        ("switch", "In service"), ("number", "Power limit"), ("update", "Firmware"),
     }
     assert created == {
         (d, f"{DOMAIN}-{serial}-{key}")

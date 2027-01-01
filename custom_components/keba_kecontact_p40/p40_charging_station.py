@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import math
 import logging
+import re
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -25,6 +26,15 @@ POLL_INTERVAL = 15  # seconds
 MAX_BACKOFF = 300  # seconds
 SLOW_REFRESH = 600  # seconds, safety refresh of sessions + load management config
 SLOW_RETRY = 60  # seconds, when the load management config could not be read
+UPDATE_FIRST_CHECK = 60  # seconds after setup until the first update check
+UPDATE_CHECK = 86400  # seconds between update checks: the wallbox asks KEBA's portal
+UPDATE_RETRY = 3600  # seconds, when a check failed
+UPDATE_WATCH = 3600  # seconds an update we requested is followed (KEBA: up to 60 minutes)
+UPDATE_GRACE = 60  # seconds after a request in which it may still report the update before
+UPDATING = {  # the states of an update that is under way
+    "DOWNLOAD_SCHEDULED", "DOWNLOADING", "DOWNLOADED", "SIGNATURE_VERIFIED", "INSTALL_SCHEDULED",
+    "INSTALLING",
+}
 # BLOCKED is an open session whose car is not drawing power (full, paused): still authorized
 ACTIVE_SESSION_STATES = ("INITIATED", "PWM_CHARGING", "BLOCKED")
 SESSION_LOOKUPS = 3  # polls to look for a session the wallbox reports but does not list yet
@@ -40,6 +50,13 @@ def _flag(value: bool | None, on: int = 1, off: int = 0) -> int | None:
     return None if value is None else on if value else off
 
 
+def lmgmt_text(config: Any, key: str) -> str | None:
+    """One config value as text, e.g. the package version. Same answer shape as below."""
+    pairs = config.get("configs") if isinstance(config, dict) else None
+    value = next((pair.get("value") for pair in pairs or [] if pair.get("key") == key), None)
+    return str(value) if value else None
+
+
 def lmgmt_value(config: Any, key: str) -> int | None:
     """One load management value. The wallbox answers {"configs": [{"key": ..., "value": "16000"}]}."""
     pairs = config.get("configs") if isinstance(config, dict) else None
@@ -50,6 +67,20 @@ def lmgmt_value(config: Any, key: str) -> int | None:
             except (TypeError, ValueError):
                 return None
     return None
+
+
+def offered_version(offer: dict | None, installed: str | None) -> str | None:
+    """The version an update check offers: the installed one when it offers none, None while
+    no check has answered. The portal names the version in the file name only."""
+    if offer is None:
+        return None
+    if not offer:
+        return installed
+    if offer.get("version"):
+        return str(offer["version"])
+    name = str(offer["location"]).rsplit("/", 1)[-1]  # KC-P40-SW-V1.6.0_<id>.raucb
+    match = re.search(r"V(\d+(?:\.\d+)+)", name)
+    return match.group(1) if match else name
 
 
 def next_poll_delay(delay: float, ok: bool) -> float:
@@ -99,6 +130,18 @@ class P40ChargingStation:
         self._last_state_key: tuple | None = None  # state when sessions were last fetched
         self._session_lookups = 0  # polls in a row that found no session for an active wallbox
         self._next_slow_refresh = 0.0  # monotonic time of the next sessions + lmgmt refresh
+        # The update check makes the wallbox ask KEBA's portal: not in the poll that sets up
+        self._next_update_check = time.monotonic() + UPDATE_FIRST_CHECK
+        self._language = hass.config.language if hass.config.language in ("fr", "de") else "en"
+        self._package_version: str | None = None
+        self._update_offer: dict | None = None  # {} = the portal offers none, None = not known
+        self._update_status: str | None = None  # of an update we requested, while we watch it
+        self._update_percent: int | None = None
+        self._update_watch_until = 0.0  # monotonic; 0 = no update of ours to watch
+        self._install_lock = asyncio.Lock()  # a second install finds the first one's watch
+        # Set by the Firmware entity while it is enabled: without it the wallbox is never
+        # asked to contact KEBA's portal
+        self.check_updates = False
 
     @property
     def device_info(self) -> P40DeviceInfo:
@@ -160,6 +203,10 @@ class P40ChargingStation:
             )
         if not state.session_active:
             self._session_lookups = 0
+        if self._update_watch_until:
+            await self._watch_update(now)
+        if self.check_updates and now >= self._next_update_check:
+            await self._check_update(now)
 
         state_key = (state.state, state.session_active, state.vehicle_plugged)
         if slow_due or state_key != self._last_state_key:
@@ -209,6 +256,18 @@ class P40ChargingStation:
             round(self._max_available_current / 1000 * per_ampere, 3)  # whole watts
             if per_ampere and self._max_available_current is not None
             else None
+        )
+        self._state_cache["Package version"] = self._package_version
+        self._state_cache["Update version"] = offered_version(
+            self._update_offer, self._package_version
+        )
+        # Home Assistant takes at most 255 characters as the summary of a release
+        self._state_cache["Update notes"] = (
+            str((self._update_offer or {}).get("description") or "")[:255] or None
+        )
+        self._state_cache["Update in progress"] = self._update_status in UPDATING
+        self._state_cache["Update percent"] = (
+            self._update_percent if self._update_status == "DOWNLOADING" else None
         )
         # Out of service is a state of its own; in an error or offline state it is not known
         self._state_cache["In service"] = (
@@ -454,6 +513,87 @@ class P40ChargingStation:
         # shortcut: whole amperes, like the current number; a fraction was never tried on a
         # wallbox. 1e-6: 4.14 kW / 0.69 must not come out as 5.99 A.
         await self.set_current_max_permanent(math.floor(power / per_ampere + 1e-6))
+
+    async def _check_update(self, now: float) -> None:
+        """Read the installed package and have the wallbox ask KEBA's portal what is newer.
+
+        A check that fails keeps what the last one found and is tried again sooner.
+        """
+        status = await self._api.update_status() or {}
+        if not self._update_watch_until and status.get("updateProcessStatus") in UPDATING:
+            # Started before Home Assistant restarted, or in the KEBA app: follow it too
+            self._update_watch_until = now + UPDATE_WATCH
+            self._update_status = status["updateProcessStatus"]
+            self._update_percent = status.get("firmwareDownloadPercent")
+        version = lmgmt_text(await self._api.package_version(), "application_version_package")
+        if not self.check_updates:  # disabled while we read: the portal is not asked
+            return
+        offer = await self._api.check_update(self._language)
+        self._package_version = version or self._package_version
+        if offer is not None:
+            self._update_offer = offer
+        failed = version is None or offer is None
+        self._next_update_check = now + (UPDATE_RETRY if failed else UPDATE_CHECK)
+
+    async def _watch_update(self, now: float) -> None:
+        """Follow the update we requested until it ends; then read the version again."""
+        status = await self._api.update_status() or {}
+        was_running = self._update_status in UPDATING
+        answered = bool(status.get("updateProcessStatus"))
+        if answered:
+            self._update_status = status["updateProcessStatus"]
+            self._update_percent = status.get("firmwareDownloadPercent")
+        # Right after the request it may still report the update before. After that, or after
+        # a running status, any other status is how ours ended, also when the restart or
+        # failed polls hid the steps between. Only a status read now counts, not a kept one.
+        settled = was_running or now >= self._update_watch_until - UPDATE_WATCH + UPDATE_GRACE
+        ended = answered and settled and self._update_status not in UPDATING
+        if ended and self._update_status != "INSTALLED":
+            _LOGGER.warning("The wallbox's update ended as %s", self._update_status)
+        if ended or now >= self._update_watch_until:
+            self._update_watch_until = 0.0
+            self._update_status = self._update_percent = None
+            self._next_update_check = 0.0  # in this poll: the version it runs now
+
+    async def install_update(self) -> None:
+        """Have the wallbox download and install the update KEBA's portal offers. It reboots."""
+        async with self._install_lock:
+            if self._update_watch_until:
+                raise HomeAssistantError("The wallbox is already installing an update")
+            # Also asked of the wallbox: an update started before Home Assistant restarted,
+            # or in the KEBA app, may be one we do not follow yet
+            status = await self._send(self._api.update_status())
+            if status is None:
+                raise HomeAssistantError("The wallbox did not say whether it is installing an update")
+            if status.get("updateProcessStatus") in UPDATING:
+                raise HomeAssistantError("The wallbox is already installing an update")
+            # Asked again now: the wallbox forgets its last check when it restarts
+            offer = await self._send(self._api.check_update(self._language))
+            if offer is not None:
+                self._update_offer = offer
+            if not offer:
+                await self._refresh()  # an offer that was withdrawn is no longer shown
+                raise HomeAssistantError(
+                    "KEBA's portal offers no update"
+                    if offer == {}
+                    else "The wallbox could not ask KEBA's portal for the update"
+                )
+            # Asked last, right before the request, and not taken from the last poll: only an
+            # explicit "no session" will do
+            state = await self._send(self._api.get_wallbox_state(self._serial_number))
+            if state is None or state.session_active is not False:
+                raise HomeAssistantError(
+                    "The update restarts the wallbox: it is not installed while a charging "
+                    "session is open or the wallbox does not say whether one is"
+                )
+            accepted = await self._send(self._api.request_update(offer))
+            if accepted:
+                self._update_watch_until = time.monotonic() + UPDATE_WATCH
+            await self._refresh(force=True)
+            if not accepted:
+                raise HomeAssistantError(
+                    "The wallbox did not accept the request to install the update"
+                )
 
     async def set_in_service(self, available: bool) -> None:
         """Put the wallbox in service, or out of it until it is put back."""

@@ -10,7 +10,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .entity import KebaBaseEntity
 
-# A setting that stays as it is left, unlike the start, pause and stop buttons: off, nobody
+# A setting that stays as it is left, unlike the start and stop buttons: off, nobody
 # can start a charging session until it is switched on again.
 IN_SERVICE = SwitchEntityDescription(
     key="In service",

@@ -544,7 +544,7 @@ class P40ApiClient:
             ),
             None,
         )
-        return str(value) if value else None
+        return value.strip() if isinstance(value, str) and value.strip() else None
 
     async def check_update(self, language: str = "en") -> dict | None:
         """Have the wallbox ask KEBA's portal for an update, as the KEBA app does.

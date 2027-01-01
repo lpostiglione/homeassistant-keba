@@ -1057,13 +1057,15 @@ async def test_install_requests_the_fresh_offer_and_follows_it_until_the_wallbox
     assert await shown() == (True, 40)
     assert await shown() == (True, 40)
     assert await shown() == (True, None)  # installing: no download percentage
-    fake.package, fake.offer = "1.6.0", {}
+    fake.package, fake.rest_api, fake.offer = "1.6.0", "2.6.0", {}
     assert await shown() == (False, None)
     assert (firmware.installed_version, firmware.state) == ("1.6.0", "off")  # read in that poll
     assert cs._update_watch_until == 0.0 and fake.update_states == []
     reads = fake.status_reads
     await shown()
     assert fake.status_reads == reads  # the watch is over: no more status reads
+    # the new package brought a new REST API, and no poll failed in between
+    assert cs.get_value("REST API version") == "2.6.0"
     await cs.close()
 
 
@@ -1138,6 +1140,8 @@ async def test_install_is_refused_in_a_session_without_an_offer_and_by_the_wallb
     [
         ({"configs": [{"key": "application_version_package", "value": "1.5.4"}]}, "1.5.4"),
         ({"configs": [{"key": "another", "value": "9"}]}, None),
+        ({"configs": [{"key": "application_version_package", "value": True}]}, None),
+        ({"configs": [{"key": "application_version_package", "value": " "}]}, None),
         ({"configs": "no list"}, None),
         ([], None),
     ],

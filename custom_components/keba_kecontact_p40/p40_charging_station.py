@@ -619,12 +619,14 @@ class P40ChargingStation:
         if not version or version == self._package_version:
             return
         self._package_version = version
+        self._versions_due = 0.0  # another package may bring another REST API: next poll
         registry = dr.async_get(self.coordinator.hass)
-        device = self._device_info and registry.async_get_device(
-            identifiers={(DOMAIN, self._device_info.device_id)}
-        )
-        if device:
-            registry.async_update_device(device.id, sw_version=version)
+        ours = (DOMAIN, self._device_info.device_id) if self._device_info else None
+        for device in dr.async_entries_for_config_entry(
+            registry, self.coordinator.config_entry.entry_id
+        ):
+            if ours in device.identifiers:
+                registry.async_update_device(device.id, sw_version=version)
 
     async def _watch_update(self, now: float) -> None:
         """Follow the update we requested until it ends; then read the version again."""

@@ -66,8 +66,9 @@ class KebaNumber(KebaBaseEntity, NumberEntity):
 
 
 class KebaPowerLimit(KebaBaseEntity, NumberEntity):
-    """The same limit as a power in kW, as the KEBA app shows it. One step is one ampere."""
+    """The same limit as a power in kW to one decimal place, as the KEBA app shows it."""
 
+    _attr_native_step = 0.1
     _max_current = MAX_CURRENT  # A, until the wallbox reports its own
 
     async def async_update(self) -> None:
@@ -76,11 +77,10 @@ class KebaPowerLimit(KebaBaseEntity, NumberEntity):
         if value := get("Curr HW"):  # as the current number: a limit once known stays
             self._max_current = int(value)
         if per_ampere := get("kW per A"):
-            # Whole watts, not rounded further: the bounds must come back as 6 A and the
-            # wallbox's own limit, also at 228 V.
-            self._attr_native_step = per_ampere
-            self._attr_native_min_value = round(MIN_CURRENT * per_ampere, 3)
-            self._attr_native_max_value = round(self._max_current * per_ampere, 3)
+            # Rounded as the value is: the bounds come back as 6 A and the wallbox's own
+            # limit, because setting a power allows for this rounding.
+            self._attr_native_min_value = round(MIN_CURRENT * per_ampere, 1)
+            self._attr_native_max_value = round(self._max_current * per_ampere, 1)
         self._attr_native_value = get(self.entity_description.key)
 
     async def async_set_native_value(self, value: float) -> None:

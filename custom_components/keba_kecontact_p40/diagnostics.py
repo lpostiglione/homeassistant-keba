@@ -30,7 +30,7 @@ async def async_get_config_entry_diagnostics(
         report |= {
             "model": station.device_info.model,
             "software_package": station.package_version,
-            "rest_api": station.device_info.sw_version,
+            "rest_api": station.device_info.api_version,
             "last_poll_ok": station.coordinator.last_update_success,
             "values": async_redact_data(station._state_cache, TO_REDACT),
         }

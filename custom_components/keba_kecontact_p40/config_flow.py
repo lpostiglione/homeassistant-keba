@@ -23,6 +23,7 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.service_info.zeroconf import ZeroconfServiceInfo
+from homeassistant.util.ssl import get_default_no_verify_context
 from homeassistant.helpers.selector import (
     TextSelector,
     TextSelectorConfig,
@@ -38,10 +39,11 @@ from .const import (
     REMOVED_ENTITIES,
     bare,
 )
-from .p40_api import (
-    P40ApiClient,
-    P40AuthError,
-    P40CertificateError,
+from keba_kecontact_p40 import (
+    KebaP40AuthError,
+    KebaP40CertificateError,
+    KebaP40Client,
+    KebaP40Error,
     certificate_fingerprint,
 )
 
@@ -77,19 +79,23 @@ async def validate_input(
     with the serial number the host reports without one (None if it reports none), and after
     it, with the one from the wallbox list.
 
-    Raises P40AuthError when the wallbox rejects the password, CannotConnect otherwise.
+    Raises KebaP40AuthError when the wallbox rejects the password, CannotConnect otherwise.
     """
     host = data[CONF_HOST]
-    api_client = None
+    api_client = device_info = None
     try:
-        shown = await certificate_fingerprint(host)
-        api_client = P40ApiClient(host, async_get_clientsession(hass, verify_ssl=False), shown)
-        logged_in = await api_client.is_p40()
-        if logged_in:
+        shown = await certificate_fingerprint(host, ssl_context=get_default_no_verify_context())
+        api_client = KebaP40Client(
+            host,
+            data.get(CONF_PASSWORD, ""),
+            session=async_get_clientsession(hass, verify_ssl=False),
+            fingerprint=shown,
+        )
+        if await api_client.is_p40():
             check(shown, await api_client.reported_serial())
-            logged_in = await api_client.login(password=data.get(CONF_PASSWORD, ""))
-        device_info = await api_client.get_device_info() if logged_in else None
-    except (P40AuthError, CertificateChanged, AbortFlow):
+            await api_client.login()
+            device_info = await api_client.get_device_info()
+    except (KebaP40AuthError, CertificateChanged, AbortFlow):
         raise
     except Exception as exc:
         _LOGGER.warning("Could not reach a P40 at %s: %r", host, exc)
@@ -99,10 +105,10 @@ async def validate_input(
             await api_client.close()
     if not device_info:
         raise CannotConnect
-    check(shown, device_info.device_id)
+    check(shown, device_info.serial_number)
     return {
         "title": device_info.model,
-        "unique_id": device_info.device_id,
+        "unique_id": device_info.serial_number,
         CONF_FINGERPRINT: shown,
     }
 
@@ -146,9 +152,9 @@ class KebaP40ConfigFlow(ConfigFlow, domain=DOMAIN):
 
         try:
             return await validate_input(self.hass, data, check)
-        except P40CertificateError:  # another one than a moment ago, when it was read
+        except KebaP40CertificateError:  # another one than a moment ago, when it was read
             errors["base"] = "cannot_connect"
-        except P40AuthError:
+        except KebaP40AuthError:
             errors["base"] = "invalid_auth"
         except CannotConnect:
             errors["base"] = "cannot_connect"
@@ -277,8 +283,10 @@ class KebaP40ConfigFlow(ConfigFlow, domain=DOMAIN):
         entry = self._get_reauth_entry()
         host = entry.data[CONF_HOST]
         try:
-            shown = await certificate_fingerprint(host)
-        except (OSError, TimeoutError):
+            shown = await certificate_fingerprint(
+                host, ssl_context=get_default_no_verify_context()
+            )
+        except KebaP40Error:
             return await self.async_step_reauth_confirm()  # which checks it when it connects
         if entry.data.get(CONF_FINGERPRINT) not in (None, shown):
             return await self._ask(CertificateChanged(entry, host, shown))

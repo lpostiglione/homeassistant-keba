@@ -27,21 +27,21 @@ class KebaBaseEntity(Entity):
         cs_info = self._charging_station.device_info
 
         self._attr_name = f"{description.name}"
-        self._attr_unique_id = f"{DOMAIN}-{cs_info.device_id}-{description.key}"
+        self._attr_unique_id = f"{DOMAIN}-{cs_info.serial_number}-{description.key}"
 
         self._attr_device_info = DeviceInfo(
-            identifiers={(DOMAIN, cs_info.device_id)},
-            manufacturer=cs_info.manufacturer,
+            identifiers={(DOMAIN, cs_info.serial_number)},
+            manufacturer="KEBA",
             model=cs_info.model_name,  # in words; the product key is the model ID
             model_id=cs_info.model if cs_info.model_name != cs_info.model else None,
-            name=f"{cs_info.manufacturer} P40",
-            serial_number=bare(cs_info.device_id),  # an old entry's ID keeps its quotes
+            name="KEBA P40",
+            serial_number=bare(cs_info.serial_number),  # an old entry's ID keeps its quotes
             hw_version=cs_info.hw_version,
             connections={(CONNECTION_NETWORK_MAC, mac) for mac in cs_info.mac_addresses},
             # The software package, as the KEBA app shows it; the REST API version and the
             # boards' firmware are diagnostic sensors
             sw_version=self._charging_station.package_version,
-            configuration_url=cs_info.webconfigurl,
+            configuration_url=cs_info.url,
         )
 
     @property

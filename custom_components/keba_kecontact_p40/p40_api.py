@@ -35,9 +35,87 @@ class P40DeviceInfo:
 
     device_id: str
     manufacturer: str = "KEBA"
-    model: str = ""
-    sw_version: str = ""
+    model: str = ""  # the product key, e.g. KC-P40-16EU0-C6S1AM00-LS1R1101BL0-BK00
+    sw_version: str = ""  # of the REST API
     webconfigurl: str = ""
+    hw_version: str | None = None  # the product's revision
+    mac_addresses: tuple[str, ...] = ()  # of its network interfaces
+
+    @property
+    def model_name(self) -> str:
+        """The model as KEBA's catalogue describes it, e.g.
+        "KeContact P40 Black (11kW-3phase | cable 6m | BLE-WLAN | RFID | MID)".
+
+        Read from the product key by the table in KEBA's technical data, checked against
+        the keys and descriptions in KEBA's product overviews. A part the key does not give
+        is left out; a key of another family stays as it is.
+        """
+        blocks = self.model.split("-")
+        if len(blocks) < 4 or blocks[:2] != ["KC", "P40"]:
+            return self.model
+        # Each character is one position of KEBA's table: "C6S1AM00" is connector, cable,
+        # phases, maximum current, RCD, meter, PLC; "LS1R1101BL0" is LAN, serial, I/O, RFID,
+        # Bluetooth, WLAN, LTE, ...; "BK00" is the cover's colour and the customer's options
+        amperes = (re.match(r"(16|32)\D", blocks[2]) or [None, None])[1]
+        body, radio, cover = (block.ljust(11) for block in (blocks + ["", ""])[3:6])
+        phases = {"1": "1", "3": "3", "S": "3"}.get(body[2])  # S: three, switchable to one
+        power = {("16", "1"): "3.7", ("16", "3"): "11", ("32", "1"): "7.4", ("32", "3"): "22"}.get(
+            (amperes, phases)
+        )
+        plc = body[6] == "P"
+        name = [
+            # a 16 A wallbox with the PLC module is sold as a P40, a 32 A one without it too
+            "KeContact P40 Pro" if amperes == "32" and plc else "KeContact P40",
+            {"WH": "White", "BK": "Black"}.get(cover[:2]),
+            "Dienstwagen" if cover[2:4] == "CC" else None,  # the company car edition
+        ]
+        features = [
+            power and f"{power}kW-{phases}phase",
+            f"cable {body[1]}m" if body[0] in "CPT" and body[1] in "46"
+            else "cable" if body[0] in "CPTN"
+            else "socket" if body[0] in "SR"
+            else None,
+            "-".join(
+                word for word, at in (("BLE", 4), ("WLAN", 5), ("LTE", 6)) if radio[at] == "1"
+            ),
+            ("RFID-15118" if plc else "RFID") if radio[3] == "R" else None,
+            {"M": "MID", "L": "MessEV"}.get(body[5]),  # the uncalibrated one is not named
+        ]
+        features = " | ".join(filter(None, features))
+        return " ".join(filter(None, name)) + (f" ({features})" if features else "")
+
+
+def config_value(answer: Any, key: str) -> str | None:
+    """One value of a config answer, {"configs": [{"key": ..., "value": ...}]}, as text."""
+    pairs = answer.get("configs") if isinstance(answer, dict) else None
+    value = next(
+        (
+            pair.get("value")
+            for pair in (pairs if isinstance(pairs, list) else [])
+            if isinstance(pair, dict) and pair.get("key") == key
+        ),
+        None,
+    )
+    return value.strip() if isinstance(value, str) and value.strip() else None
+
+
+def network_macs(answer: Any) -> tuple[str, ...]:
+    """The MAC addresses of the wallbox's network interfaces, in use or not: each is its
+    own, whichever it is reached by. From its answer {"data": [{"macAddr": ...}, ...]};
+    the loopback has none (all zeros)."""
+    interfaces = answer.get("data") if isinstance(answer, dict) else None
+    macs = (
+        interface.get("macAddr")
+        for interface in (interfaces if isinstance(interfaces, list) else [])
+        if isinstance(interface, dict)
+    )
+    return tuple(
+        mac.lower()
+        for mac in macs
+        if isinstance(mac, str)
+        and re.fullmatch(r"(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}", mac)
+        and mac != "00:00:00:00:00:00"
+    )
 
 
 @dataclass
@@ -392,6 +470,11 @@ class P40ApiClient:
             model=own.get("model") or "KEBA P40",
             sw_version=version,
             webconfigurl=f"https://{self._host}:8443",
+            # For the device page only: a wallbox that does not say leaves them empty
+            hw_version=config_value(
+                await self._request("GET", "/v2/configs/system/device_info"), "revision"
+            ),
+            mac_addresses=network_macs(await self._request("GET", "/v2/configs/network")),
         )
 
     @staticmethod
@@ -534,17 +617,10 @@ class P40ApiClient:
     async def package_version(self) -> str | None:
         """The installed software package, e.g. "1.5.4": what KEBA calls the firmware version
         and what an update replaces. None when the wallbox does not say."""
-        result = await self._request("GET", "/v2/configs/system/application_version_package")
-        pairs = result.get("configs") if isinstance(result, dict) else None
-        value = next(
-            (
-                pair.get("value")
-                for pair in (pairs if isinstance(pairs, list) else [])
-                if isinstance(pair, dict) and pair.get("key") == "application_version_package"
-            ),
-            None,
+        return config_value(
+            await self._request("GET", "/v2/configs/system/application_version_package"),
+            "application_version_package",
         )
-        return value.strip() if isinstance(value, str) and value.strip() else None
 
     async def check_update(self, language: str = "en") -> dict | None:
         """Have the wallbox ask KEBA's portal for an update, as the KEBA app does.

@@ -42,6 +42,16 @@ class KebaFirmwareUpdate(KebaBaseEntity, UpdateEntity):
         self._attr_in_progress = bool(get("Update in progress"))
         self._attr_update_percentage = get("Update percent")
 
+    async def async_added_to_hass(self) -> None:
+        """While this entity is enabled, the wallbox asks KEBA's portal once a day."""
+        await super().async_added_to_hass()
+        self._charging_station.check_updates = True
+
+    async def async_will_remove_from_hass(self) -> None:
+        """Disabled or removed: no more checks."""
+        self._charging_station.check_updates = False
+        await super().async_will_remove_from_hass()
+
     async def async_install(self, version: str | None, backup: bool, **kwargs: Any) -> None:
         """Have the wallbox download and install the offered update; it restarts."""
         await self._charging_station.install_update()

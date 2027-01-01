@@ -1,6 +1,6 @@
 # KEBA P40 Wallbox for Home Assistant
 
-A custom integration for the **KEBA KeContact P40 and P40 Pro** wallboxes. It talks to the wallbox's local REST API. Nothing goes through the KEBA cloud.
+A custom integration for the **KEBA KeContact P40 and P40 Pro** wallboxes. It talks to the wallbox's local REST API. Nothing goes through the KEBA cloud, with one exception you can switch off: for the **Firmware** update entity the wallbox itself asks KEBA's update portal once a day.
 
 This is a community project and is not affiliated with KEBA.
 
@@ -28,7 +28,7 @@ What the other one has and this one leaves out: a pause button. It writes a 0 A 
 - A number **Charging power limit** in kW, as in the KEBA app. It **writes** the installation's "maximum available current" to the wallbox, the same setting the app changes, and the wallbox keeps it until it is changed again. The power is the current times the nominal voltage times the phases in use. A power you enter is rounded down to whole amperes
 - The same limit in A, as **Charging current limit** under Configuration. Changing one moves the other. Setups from before version 5.4 have it switched on, new ones switch it on in the entity's settings. An action that sets numbers on the wallbox as a whole device or area reaches the power limit, not this one
 - Buttons to refresh, to **restart the wallbox** and, on socket models, to unlock the socket
-- An update entity **Firmware**, as in the KEBA app. Once a day the wallbox asks KEBA's portal whether there is a newer software package, and Home Assistant shows the installed version, the offered one and KEBA's description. **Install** has the wallbox download, verify and install it; the wallbox restarts when it is done, so it is refused while a charging session is open. The wallbox needs its internet connection for both
+- An update entity **Firmware**, as in the KEBA app. Once a day the wallbox asks KEBA's portal whether there is a newer software package, and Home Assistant shows the installed version, the offered one and KEBA's description. **Install** has the wallbox download, verify and install it; the wallbox restarts when it is done, so it is refused while a charging session is open. The wallbox needs its internet connection for both. Disable the entity and the integration never has the wallbox contact KEBA
 - Setups from before version 5.4 keep their lock: unlocking starts a session, locking stops it, as the two buttons do. New setups have it switched off, and version 6 removes it
 - A diagnostics download on the integration's page, without the password, the RFID tags, the address, the serial number and the name you gave the wallbox
 

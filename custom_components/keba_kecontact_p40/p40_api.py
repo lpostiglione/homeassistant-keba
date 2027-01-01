@@ -533,10 +533,11 @@ class P40ApiClient:
         The update it offers (its "location" and how to verify it), {} when it offers none,
         None when the check failed (the wallbox is offline, the portal does not answer).
         """
+        no_update: dict = {}  # only the 204 answer is this object: an empty 200 is a failure
         result = await self._request(
-            "POST", "/v2/updates/portal/check", {"language": language}, on_204={}
+            "POST", "/v2/updates/portal/check", {"language": language}, on_204=no_update
         )
-        if result == {} or (isinstance(result, dict) and result.get("location")):
+        if result is no_update or (isinstance(result, dict) and result.get("location")):
             return result
         return None
 

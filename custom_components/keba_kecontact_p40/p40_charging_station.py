@@ -30,6 +30,7 @@ UPDATE_FIRST_CHECK = 60  # seconds after setup until the first update check
 UPDATE_CHECK = 86400  # seconds between update checks: the wallbox asks KEBA's portal
 UPDATE_RETRY = 3600  # seconds, when a check failed
 UPDATE_WATCH = 3600  # seconds an update we requested is followed (KEBA: up to 60 minutes)
+UPDATE_GRACE = 60  # seconds after a request in which it may still report the update before
 UPDATING = {  # the states of an update that is under way
     "DOWNLOAD_SCHEDULED", "DOWNLOADING", "DOWNLOADED", "SIGNATURE_VERIFIED", "INSTALL_SCHEDULED",
     "INSTALLING",
@@ -137,6 +138,9 @@ class P40ChargingStation:
         self._update_status: str | None = None  # of an update we requested, while we watch it
         self._update_percent: int | None = None
         self._update_watch_until = 0.0  # monotonic; 0 = no update of ours to watch
+        # Set by the Firmware entity while it is enabled: without it the wallbox is never
+        # asked to contact KEBA's portal
+        self.check_updates = False
 
     @property
     def device_info(self) -> P40DeviceInfo:
@@ -200,7 +204,7 @@ class P40ChargingStation:
             self._session_lookups = 0
         if self._update_watch_until:
             await self._watch_update(now)
-        if now >= self._next_update_check:
+        if self.check_updates and now >= self._next_update_check:
             await self._check_update(now)
 
         state_key = (state.state, state.session_active, state.vehicle_plugged)
@@ -529,9 +533,11 @@ class P40ChargingStation:
         if status.get("updateProcessStatus"):
             self._update_status = status["updateProcessStatus"]
             self._update_percent = status.get("firmwareDownloadPercent")
-        # Right after the request it may still report the update before: only a status that
-        # follows a running one ends the watch, or the time KEBA gives an update.
-        ended = was_running and self._update_status not in UPDATING
+        # Right after the request it may still report the update before. After that, or after
+        # a running status, any other status is how ours ended, also when the restart or
+        # failed polls hid the steps between.
+        settled = was_running or now >= self._update_watch_until - UPDATE_WATCH + UPDATE_GRACE
+        ended = settled and self._update_status not in (UPDATING | {None})
         if ended and self._update_status != "INSTALLED":
             _LOGGER.warning("The wallbox's update ended as %s", self._update_status)
         if ended or now >= self._update_watch_until:
@@ -541,19 +547,26 @@ class P40ChargingStation:
 
     async def install_update(self) -> None:
         """Have the wallbox download and install the update KEBA's portal offers. It reboots."""
-        if self._state_cache.get("Session Active"):
+        if self._update_watch_until:
+            raise HomeAssistantError("The wallbox is already installing an update")
+        # Asked now, not taken from the last poll: only an explicit "no session" will do
+        state = await self._send(self._api.get_wallbox_state(self._serial_number))
+        if state is None or state.session_active is not False:
             raise HomeAssistantError(
-                "A charging session is open: the update restarts the wallbox. Stop it first."
+                "The update restarts the wallbox: it is not installed while a charging session "
+                "is open or the wallbox does not say whether one is"
             )
         # Asked again now: the wallbox forgets its last check when it restarts
         offer = await self._send(self._api.check_update(self._language))
+        if offer is not None:
+            self._update_offer = offer
         if not offer:
+            await self._refresh()  # an offer that was withdrawn is no longer shown
             raise HomeAssistantError(
                 "KEBA's portal offers no update"
                 if offer == {}
                 else "The wallbox could not ask KEBA's portal for the update"
             )
-        self._update_offer = offer
         accepted = await self._send(self._api.request_update(offer))
         if accepted:
             self._update_watch_until = time.monotonic() + UPDATE_WATCH

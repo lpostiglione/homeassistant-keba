@@ -138,6 +138,7 @@ class P40ChargingStation:
         self._update_status: str | None = None  # of an update we requested, while we watch it
         self._update_percent: int | None = None
         self._update_watch_until = 0.0  # monotonic; 0 = no update of ours to watch
+        self._install_lock = asyncio.Lock()  # a second install finds the first one's watch
         # Set by the Firmware entity while it is enabled: without it the wallbox is never
         # asked to contact KEBA's portal
         self.check_updates = False
@@ -518,7 +519,15 @@ class P40ChargingStation:
 
         A check that fails keeps what the last one found and is tried again sooner.
         """
+        status = await self._api.update_status() or {}
+        if not self._update_watch_until and status.get("updateProcessStatus") in UPDATING:
+            # Started before Home Assistant restarted, or in the KEBA app: follow it too
+            self._update_watch_until = now + UPDATE_WATCH
+            self._update_status = status["updateProcessStatus"]
+            self._update_percent = status.get("firmwareDownloadPercent")
         version = lmgmt_text(await self._api.package_version(), "application_version_package")
+        if not self.check_updates:  # disabled while we read: the portal is not asked
+            return
         offer = await self._api.check_update(self._language)
         self._package_version = version or self._package_version
         if offer is not None:
@@ -530,14 +539,15 @@ class P40ChargingStation:
         """Follow the update we requested until it ends; then read the version again."""
         status = await self._api.update_status() or {}
         was_running = self._update_status in UPDATING
-        if status.get("updateProcessStatus"):
+        answered = bool(status.get("updateProcessStatus"))
+        if answered:
             self._update_status = status["updateProcessStatus"]
             self._update_percent = status.get("firmwareDownloadPercent")
         # Right after the request it may still report the update before. After that, or after
         # a running status, any other status is how ours ended, also when the restart or
-        # failed polls hid the steps between.
+        # failed polls hid the steps between. Only a status read now counts, not a kept one.
         settled = was_running or now >= self._update_watch_until - UPDATE_WATCH + UPDATE_GRACE
-        ended = settled and self._update_status not in (UPDATING | {None})
+        ended = answered and settled and self._update_status not in UPDATING
         if ended and self._update_status != "INSTALLED":
             _LOGGER.warning("The wallbox's update ended as %s", self._update_status)
         if ended or now >= self._update_watch_until:
@@ -547,32 +557,43 @@ class P40ChargingStation:
 
     async def install_update(self) -> None:
         """Have the wallbox download and install the update KEBA's portal offers. It reboots."""
-        if self._update_watch_until:
-            raise HomeAssistantError("The wallbox is already installing an update")
-        # Asked now, not taken from the last poll: only an explicit "no session" will do
-        state = await self._send(self._api.get_wallbox_state(self._serial_number))
-        if state is None or state.session_active is not False:
-            raise HomeAssistantError(
-                "The update restarts the wallbox: it is not installed while a charging session "
-                "is open or the wallbox does not say whether one is"
-            )
-        # Asked again now: the wallbox forgets its last check when it restarts
-        offer = await self._send(self._api.check_update(self._language))
-        if offer is not None:
-            self._update_offer = offer
-        if not offer:
-            await self._refresh()  # an offer that was withdrawn is no longer shown
-            raise HomeAssistantError(
-                "KEBA's portal offers no update"
-                if offer == {}
-                else "The wallbox could not ask KEBA's portal for the update"
-            )
-        accepted = await self._send(self._api.request_update(offer))
-        if accepted:
-            self._update_watch_until = time.monotonic() + UPDATE_WATCH
-        await self._refresh(force=True)
-        if not accepted:
-            raise HomeAssistantError("The wallbox did not accept the request to install the update")
+        async with self._install_lock:
+            if self._update_watch_until:
+                raise HomeAssistantError("The wallbox is already installing an update")
+            # Also asked of the wallbox: an update started before Home Assistant restarted,
+            # or in the KEBA app, may be one we do not follow yet
+            status = await self._send(self._api.update_status())
+            if status is None:
+                raise HomeAssistantError("The wallbox did not say whether it is installing an update")
+            if status.get("updateProcessStatus") in UPDATING:
+                raise HomeAssistantError("The wallbox is already installing an update")
+            # Asked again now: the wallbox forgets its last check when it restarts
+            offer = await self._send(self._api.check_update(self._language))
+            if offer is not None:
+                self._update_offer = offer
+            if not offer:
+                await self._refresh()  # an offer that was withdrawn is no longer shown
+                raise HomeAssistantError(
+                    "KEBA's portal offers no update"
+                    if offer == {}
+                    else "The wallbox could not ask KEBA's portal for the update"
+                )
+            # Asked last, right before the request, and not taken from the last poll: only an
+            # explicit "no session" will do
+            state = await self._send(self._api.get_wallbox_state(self._serial_number))
+            if state is None or state.session_active is not False:
+                raise HomeAssistantError(
+                    "The update restarts the wallbox: it is not installed while a charging "
+                    "session is open or the wallbox does not say whether one is"
+                )
+            accepted = await self._send(self._api.request_update(offer))
+            if accepted:
+                self._update_watch_until = time.monotonic() + UPDATE_WATCH
+            await self._refresh(force=True)
+            if not accepted:
+                raise HomeAssistantError(
+                    "The wallbox did not accept the request to install the update"
+                )
 
     async def set_in_service(self, available: bool) -> None:
         """Put the wallbox in service, or out of it until it is put back."""
